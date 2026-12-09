@@ -460,6 +460,18 @@ func frictionSegment(rules ...map[string]any) map[string]any {
 // numbers behind the audiences cannot disagree.
 func (s *Server) frictionAudiences(ctx context.Context, siteID any, from, to time.Time, environment, kind string) ([]frictionAudience, error) {
 	var blocked, repeatBlocked, lostInSearch, searchedNothing int64
+	// Each report reads only two of the four groups, and a person enters a group
+	// only through rows of a few kinds: friction signals and conversions for the
+	// Frustration report, the search events for the Search report. Every other
+	// row leaves all of that person's counts at zero, and a person whose counts
+	// are all zero is in no group, so leaving those rows out changes no number.
+	// Aggregating the whole period per person instead — page views, clicks and
+	// all — is what made both reports outlast the analytical deadline on a busy
+	// site.
+	relevant := `(event_name=ANY($5) OR is_conversion)`
+	if kind == "search" {
+		relevant = `event_name IN ('search','search_no_result','search_click')`
+	}
 	err := s.DB.QueryRow(ctx, `WITH person AS (
 			SELECT entity_id,
 				count(*) FILTER(WHERE event_name=ANY($5)) friction,
@@ -469,7 +481,7 @@ func (s *Server) frictionAudiences(ctx context.Context, siteID any, from, to tim
 				count(*) FILTER(WHERE event_name='search_no_result' OR (event_name='search' AND properties->>'result_count'='0')) zero_results,
 				count(*) FILTER(WHERE event_name='search_click') search_clicks
 			FROM analytics_events
-			WHERE site_id=$1 AND environment=$4 AND event_timestamp >= $2 AND event_timestamp < $3
+			WHERE site_id=$1 AND environment=$4 AND event_timestamp >= $2 AND event_timestamp < $3 AND `+relevant+`
 			GROUP BY entity_id)
 		SELECT count(*) FILTER(WHERE friction > 0 AND conversions = 0),
 			count(*) FILTER(WHERE friction_sessions >= 2),

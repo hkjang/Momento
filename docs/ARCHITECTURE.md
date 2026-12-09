@@ -21,7 +21,7 @@ Scheduled Report / Segment Aggregate
   → Webhook / Confluence / Mail Gateway / Internal Message / AI Agent
 ```
 
-Collector는 개인정보 필터가 적용된 Inbox commit 이후 `202 Accepted`를 반환합니다. 여러 Momento 컨테이너를 실행하면 `FOR UPDATE SKIP LOCKED`로 inbox 작업을 나누므로 Collector와 Worker를 함께 수평 확장할 수 있습니다. Worker는 작업마다 PostgreSQL savepoint를 두어 한 작업의 SQL 오류가 같은 batch의 정상 작업과 retry/dead-letter 기록을 중단하지 않게 합니다. 중복 `event_id`는 `(site_id, event_id)` unique key로 제거합니다.
+Collector는 개인정보 필터가 적용된 Inbox commit 이후 `202 Accepted`를 반환합니다. 여러 Momento 컨테이너를 실행하면 `FOR UPDATE SKIP LOCKED`로 inbox 작업을 나누므로 Collector와 Worker를 함께 수평 확장할 수 있습니다. Worker는 작업마다 PostgreSQL savepoint를 두어 한 작업의 SQL 오류가 같은 batch의 정상 작업과 retry/dead-letter 기록을 중단하지 않게 합니다. 중복 `event_id`는 `(site_id, event_id)` unique key로 제거합니다. Worker는 데이터 품질 카운터(`data_quality_daily`)를 batch 동안 메모리에 모았다가 commit 직전에 행마다 한 번씩 고정된 순서로 기록하므로, Collector가 같은 카운터 행을 갱신할 때 Worker batch 전체가 끝나기를 기다리지 않습니다. 식별 Event는 방문자의 연결 사용자가 실제로 바뀐 경우에만 요약 테이블 행을 다시 씁니다.
 
 `raw_events`는 불변 원본이고 `analytics_events` read model이 `(site, visitor_id) → user_id`의 결정적 연결을 적용합니다. 식별된 사용자는 `u:<user_id>`, 익명 사용자는 `v:<visitor_id>`로 namespace를 분리해 ID 충돌을 막습니다. 같은 SSO User ID를 가진 여러 브라우저와 로그인 전 Event는 하나의 사용자로 분석되며 fingerprint는 사용하지 않습니다. 최신 canonical User Property는 과거 익명 Event의 User-scope 부서·조직 차원에도 적용하지만 Raw Event 자체는 수정하지 않습니다.
 

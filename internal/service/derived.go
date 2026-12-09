@@ -13,6 +13,16 @@ import (
 // RebuildEnvironmentDateRange reconciles site-local daily aggregates from Raw
 // Events. It is used for late-arriving events and administrator backfills while
 // keeping Raw Events immutable.
+//
+// The range statements select by the site-local calendar date, an expression no
+// index can answer, so a late event for one day used to read the site's entire
+// history three times. Each statement now also bounds event_timestamp itself:
+// from local midnight of the first day to local midnight after the last, in the
+// site's own time zone, widened by an hour on each side so a daylight-saving
+// shift at midnight cannot push an event of the range outside it. The time
+// zone comes from a scalar subquery rather than the join, so the bound is a
+// constant the index on (site_id, environment, event_timestamp) can use; the
+// local-date predicate that follows still decides which rows belong.
 func RebuildEnvironmentDateRange(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, environment string, from, to time.Time) error {
 	for _, table := range []string{"daily_site_sessions", "daily_site_visitors", "daily_site_metrics"} {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE site_id=$1 AND environment=$2 AND event_date >= $3::date AND event_date <= $4::date`, siteID, environment, from, to); err != nil {
@@ -209,7 +219,7 @@ SELECT e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment
 	count(*) FILTER(WHERE e.event_name='page_view'),count(*) FILTER(WHERE e.is_conversion),
 	` + insight.RevenueAmountSQL("e") + `
 FROM raw_events e JOIN sites s ON s.id=e.site_id
-WHERE e.site_id=$1 AND e.environment=$2 AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
+WHERE e.site_id=$1 AND e.environment=$2 AND e.event_timestamp >= ($3::date::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) - interval '1 hour' AND e.event_timestamp < (($4::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) + interval '1 hour' AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
 GROUP BY e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment`
 
 const rebuildRangeDailyVisitorsSQL = `INSERT INTO daily_site_visitors(site_id,event_date,environment,visitor_id,user_id,first_seen,last_seen,event_count,conversion_count,user_properties)
@@ -219,7 +229,7 @@ SELECT e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment
 	coalesce((array_agg(e.user_properties ORDER BY e.event_timestamp DESC,e.id DESC) FILTER(WHERE e.user_properties <> '{}'::jsonb))[1],'{}'::jsonb)
 FROM raw_events e JOIN sites s ON s.id=e.site_id
 LEFT JOIN visitor_identities i ON i.site_id=e.site_id AND i.visitor_id=e.visitor_id
-WHERE e.site_id=$1 AND e.environment=$2 AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
+WHERE e.site_id=$1 AND e.environment=$2 AND e.event_timestamp >= ($3::date::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) - interval '1 hour' AND e.event_timestamp < (($4::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) + interval '1 hour' AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
 GROUP BY e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment,e.visitor_id,i.user_id`
 
 const rebuildRangeDailySessionsSQL = `INSERT INTO daily_site_sessions(site_id,event_date,environment,session_id,visitor_id,user_id,first_seen,last_seen)
@@ -229,5 +239,5 @@ SELECT e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment
 	min(e.event_timestamp),max(e.event_timestamp)
 FROM raw_events e JOIN sites s ON s.id=e.site_id
 LEFT JOIN visitor_identities i ON i.site_id=e.site_id AND i.visitor_id=e.visitor_id
-WHERE e.site_id=$1 AND e.environment=$2 AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
+WHERE e.site_id=$1 AND e.environment=$2 AND e.event_timestamp >= ($3::date::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) - interval '1 hour' AND e.event_timestamp < (($4::date + 1)::timestamp AT TIME ZONE (SELECT timezone FROM sites WHERE id=$1)) + interval '1 hour' AND (e.event_timestamp AT TIME ZONE s.timezone)::date >= $3::date AND (e.event_timestamp AT TIME ZONE s.timezone)::date <= $4::date
 GROUP BY e.site_id,(e.event_timestamp AT TIME ZONE s.timezone)::date,e.environment,e.session_id`

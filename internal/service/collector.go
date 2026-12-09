@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -227,13 +228,33 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	if location, loadErr := time.LoadLocation(site.Timezone); loadErr == nil {
 		receivedDate = receivedDate.In(location)
 	}
+	// One upsert per event name rather than per event. A batch of a hundred page
+	// views used to be a hundred round trips against the same counter row, each
+	// waiting on the row lock the previous one took. The names are visited in a
+	// fixed order so two requests carrying the same names in a different order
+	// lock the rows in the same order and cannot deadlock each other.
+	type receivedCount struct{ received, warnings int64 }
+	counts := map[string]*receivedCount{}
 	for _, event := range req.Events {
-		warningCount := int64(0)
-		if _, ok := event.Properties["_momento_contract_warnings"]; ok {
-			warningCount = 1
+		count := counts[event.Name]
+		if count == nil {
+			count = &receivedCount{}
+			counts[event.Name] = count
 		}
+		count.received++
+		if _, ok := event.Properties["_momento_contract_warnings"]; ok {
+			count.warnings++
+		}
+	}
+	countedNames := make([]string, 0, len(counts))
+	for name := range counts {
+		countedNames = append(countedNames, name)
+	}
+	sort.Strings(countedNames)
+	for _, name := range countedNames {
+		count := counts[name]
 		if _, err := tx.Exec(ctx, `INSERT INTO data_quality_daily(site_id,event_date,environment,event_name,received,warnings)
-			VALUES($1,$2,$3,$4,1,$5) ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET received=data_quality_daily.received+1,warnings=data_quality_daily.warnings+excluded.warnings,updated_at=now()`, site.ID, receivedDate.Format("2006-01-02"), req.Environment, event.Name, warningCount); err != nil {
+			VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET received=data_quality_daily.received+excluded.received,warnings=data_quality_daily.warnings+excluded.warnings,updated_at=now()`, site.ID, receivedDate.Format("2006-01-02"), req.Environment, name, count.received, count.warnings); err != nil {
 			return 0, err
 		}
 	}
@@ -305,6 +326,9 @@ func originAllowed(origin string, allowed []string) bool {
 // zero value would say for all of them.
 type privacyConfig = privacypolicy.Policy
 
+// inboxBatchSize is how many inbox rows one worker transaction takes.
+const inboxBatchSize = 100
+
 type Worker struct {
 	DB *pgxpool.Pool
 	// RetentionBatchSize bounds one retention delete statement. Zero means
@@ -322,8 +346,22 @@ func (w Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := w.processBatch(ctx); err != nil && ctx.Err() == nil {
-				slog.Error("event worker batch failed", "error", err)
+			// A full batch means more is probably waiting. Taking one batch per
+			// tick capped the worker at a thousand inbox rows a second however
+			// fast the database was, so a backlog built up after any burst and
+			// every report lagged behind it. Keep going until a batch comes back
+			// short, checking for shutdown between batches.
+			for ctx.Err() == nil {
+				processed, err := w.processBatchCount(ctx)
+				if err != nil {
+					if ctx.Err() == nil {
+						slog.Error("event worker batch failed", "error", err)
+					}
+					break
+				}
+				if processed < inboxBatchSize {
+					break
+				}
 			}
 		case <-cleanup.C:
 			if err := w.cleanup(ctx); err != nil && ctx.Err() == nil {
@@ -334,14 +372,21 @@ func (w Worker) Run(ctx context.Context) {
 }
 
 func (w Worker) processBatch(ctx context.Context) error {
+	_, err := w.processBatchCount(ctx)
+	return err
+}
+
+// processBatchCount processes one batch and says how many inbox rows it took,
+// so the loop can tell a full batch (more is probably waiting) from the tail.
+func (w Worker) processBatchCount(ctx context.Context) (int, error) {
 	tx, err := w.DB.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT id,site_id,payload,attempts FROM event_inbox WHERE processed_at IS NULL AND available_at<=now() ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	rows, err := tx.Query(ctx, `SELECT id,site_id,payload,attempts FROM event_inbox WHERE processed_at IS NULL AND available_at<=now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, inboxBatchSize)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	type job struct {
 		id       int64
@@ -349,62 +394,81 @@ func (w Worker) processBatch(ctx context.Context) error {
 		payload  []byte
 		attempts int
 	}
-	jobs := make([]job, 0, 100)
+	jobs := make([]job, 0, inboxBatchSize)
 	for rows.Next() {
 		var j job
 		if err := rows.Scan(&j.id, &j.siteID, &j.payload, &j.attempts); err != nil {
 			rows.Close()
-			return err
+			return 0, err
 		}
 		jobs = append(jobs, j)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	privacy, err := privacypolicy.Load(ctx, tx)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	tally := qualityTally{}
+	batch := &batchState{conversions: map[conversionKey]bool{}, dimensions: map[dimensionKey]bool{}}
 	for _, job := range jobs {
 		if _, err := tx.Exec(ctx, `SAVEPOINT momento_inbox_job`); err != nil {
-			return err
+			return 0, err
 		}
-		if processErr := w.processOne(ctx, tx, job.siteID, job.payload, privacy); processErr != nil {
+		state := &jobState{tally: qualityTally{}, dimensions: map[dimensionKey]bool{}}
+		if processErr := w.processOne(ctx, tx, job.siteID, job.payload, privacy, state, batch); processErr != nil {
 			// A PostgreSQL statement error aborts the current transaction until it is
 			// rolled back. Isolating every inbox job keeps the retry/dead-letter update
 			// writable and prevents one malformed event from blocking the whole batch.
 			if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT momento_inbox_job`); err != nil {
-				return fmt.Errorf("rollback failed inbox job %d: %w", job.id, err)
+				return 0, fmt.Errorf("rollback failed inbox job %d: %w", job.id, err)
 			}
 			if job.attempts >= 9 {
 				if _, err := tx.Exec(ctx, `INSERT INTO event_dead_letters(inbox_id,site_id,payload,error) VALUES($1,$2,$3,$4)`, job.id, job.siteID, job.payload, processErr.Error()); err != nil {
-					return fmt.Errorf("dead-letter inbox job %d: %w", job.id, err)
+					return 0, fmt.Errorf("dead-letter inbox job %d: %w", job.id, err)
 				}
 				if _, err := tx.Exec(ctx, `UPDATE event_inbox SET attempts=attempts+1,last_error=$2,processed_at=now() WHERE id=$1`, job.id, processErr.Error()); err != nil {
-					return fmt.Errorf("finish dead-lettered inbox job %d: %w", job.id, err)
+					return 0, fmt.Errorf("finish dead-lettered inbox job %d: %w", job.id, err)
 				}
 			} else {
 				if _, err := tx.Exec(ctx, `UPDATE event_inbox SET attempts=attempts+1,last_error=$2,available_at=now()+least(interval '5 minutes', interval '1 second' * power(2,least(attempts,8))) WHERE id=$1`, job.id, processErr.Error()); err != nil {
-					return fmt.Errorf("schedule retry for inbox job %d: %w", job.id, err)
+					return 0, fmt.Errorf("schedule retry for inbox job %d: %w", job.id, err)
 				}
 			}
 			if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT momento_inbox_job`); err != nil {
-				return err
+				return 0, err
 			}
 			continue
 		}
 		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT momento_inbox_job`); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE event_inbox SET processed_at=now(),last_error=NULL WHERE id=$1`, job.id); err != nil {
-			return fmt.Errorf("finish inbox job %d: %w", job.id, err)
+			return 0, fmt.Errorf("finish inbox job %d: %w", job.id, err)
+		}
+		tally.merge(state.tally)
+		for key := range state.dimensions {
+			batch.dimensions[key] = true
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tally.flush(ctx, tx); err != nil {
+		return 0, fmt.Errorf("record data quality counters: %w", err)
+	}
+	return len(jobs), tx.Commit(ctx)
 }
 
-func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, body []byte, privacy privacyConfig) error {
+// conversionKey caches whether an event name is a registered conversion for
+// the length of one batch, instead of asking for every event.
+type conversionKey struct {
+	siteID uuid.UUID
+	name   string
+}
+
+func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, body []byte, privacy privacyConfig, state *jobState, batch *batchState) error {
+	tally := state.tally
+	conversions := batch.conversions
 	var p model.InboxPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return err
@@ -492,7 +556,13 @@ func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, bod
 		}
 		conversion := event.Name == "conversion" || event.Name == "purchase"
 		if !conversion {
-			_ = tx.QueryRow(ctx, `SELECT conversion FROM event_definitions WHERE site_id=$1 AND name=$2`, siteID, event.Name).Scan(&conversion)
+			key := conversionKey{siteID: siteID, name: event.Name}
+			cached, known := conversions[key]
+			if !known {
+				_ = tx.QueryRow(ctx, `SELECT conversion FROM event_definitions WHERE site_id=$1 AND name=$2`, siteID, event.Name).Scan(&cached)
+				conversions[key] = cached
+			}
+			conversion = cached
 		}
 		propsJSON, _ := json.Marshal(props)
 		userJSON, _ := json.Marshal(userProps)
@@ -504,12 +574,12 @@ func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, bod
 			return err
 		}
 		if result.RowsAffected() > 0 {
-			if err := recordAcceptedQuality(ctx, tx, siteID, p, event, eventTime, location, userID, networkName); err != nil {
+			if err := recordAcceptedQuality(ctx, tx, tally, siteID, p, event, eventTime, location, userID, networkName); err != nil {
 				return err
 			}
 			p.PrivacyBlocked = 0
 			p.PIIDetected = 0
-			if err := recordCardinality(ctx, tx, siteID, p.Request.Environment, eventTime, location, event, pageURL, networkName, cardinalityLimit); err != nil {
+			if err := recordCardinality(ctx, tx, state, batch, siteID, p.Request.Environment, eventTime, location, event, pageURL, networkName, cardinalityLimit); err != nil {
 				return err
 			}
 			if userID != "" {
@@ -521,34 +591,48 @@ func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, bod
 			if err != nil {
 				return err
 			}
+			// The summary upserts below depend on the canonical user and not on
+			// each other, so they travel to the database as one pipelined batch
+			// instead of seven round trips. They still run in this order, in
+			// this transaction, and the first failure fails the job.
+			summaries := &pipeline{}
 			if canonicalUserID != "" {
-				if _, err := tx.Exec(ctx, `UPDATE visitor_identities SET last_seen=greatest(last_seen,$3),updated_at=now() WHERE site_id=$1 AND visitor_id=$2`, siteID, p.Request.VisitorID, eventTime); err != nil {
+				// The identity upsert above already moved last_seen forward when
+				// this event carried the user id itself.
+				if userID == "" {
+					_, _ = summaries.Exec(ctx, `UPDATE visitor_identities SET last_seen=greatest(last_seen,$3),updated_at=now() WHERE site_id=$1 AND visitor_id=$2`, siteID, p.Request.VisitorID, eventTime)
+				}
+				if err := updateIdentifiedUser(ctx, summaries, siteID, p.Request.VisitorID, canonicalUserID, userJSON, eventTime); err != nil {
 					return err
 				}
-				if err := updateIdentifiedUser(ctx, tx, siteID, p.Request.VisitorID, canonicalUserID, userJSON, eventTime); err != nil {
-					return err
-				}
 			}
-			if err := updateSession(ctx, tx, siteID, p.Request, event, eventTime, canonicalUserID, pageURL, ctxValue, sessionProps, conversion); err != nil {
+			if err := updateSession(ctx, summaries, siteID, p.Request, event, eventTime, canonicalUserID, pageURL, ctxValue, sessionProps, conversion); err != nil {
 				return err
 			}
-			if err := updateVisitorSession(ctx, tx, siteID, p.Request.VisitorID, p.Request.SessionID, canonicalUserID, eventTime); err != nil {
+			if err := updateVisitorSession(ctx, summaries, siteID, p.Request.VisitorID, p.Request.SessionID, canonicalUserID, eventTime); err != nil {
 				return err
 			}
-			if err := updateDailyAggregates(ctx, tx, siteID, p.Request.Environment, p.Request.VisitorID, p.Request.SessionID, canonicalUserID, userJSON, event, eventTime, location, conversion); err != nil {
+			if err := updateDailyAggregates(ctx, summaries, siteID, p.Request.Environment, p.Request.VisitorID, p.Request.SessionID, canonicalUserID, userJSON, event, eventTime, location, conversion); err != nil {
+				return err
+			}
+			if err := summaries.send(ctx, tx); err != nil {
 				return err
 			}
 		} else {
 			local := eventTime.In(location)
-			_, _ = tx.Exec(ctx, `INSERT INTO data_quality_daily(site_id,event_date,environment,event_name,duplicates) VALUES($1,$2,$3,$4,1)
-				ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET duplicates=data_quality_daily.duplicates+1,updated_at=now()`, siteID, local.Format("2006-01-02"), p.Request.Environment, event.Name)
+			tally.row(siteID, local.Format("2006-01-02"), p.Request.Environment, event.Name).duplicates++
 		}
 	}
 	return nil
 }
 
 func updateVisitorIdentity(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visitorID, userID string, eventTime time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO visitor_identities(site_id,visitor_id,user_id,first_seen,linked_at,last_seen)
+	// The user this visitor was linked to before this event, if any. Only a
+	// change of link can leave a profile without visitors, so only that user is
+	// checked afterwards.
+	var previous, current string
+	err := tx.QueryRow(ctx, `WITH previous AS (SELECT user_id FROM visitor_identities WHERE site_id=$1 AND visitor_id=$2)
+		INSERT INTO visitor_identities(site_id,visitor_id,user_id,first_seen,linked_at,last_seen)
 		VALUES($1,$2,$3,coalesce((SELECT first_seen FROM visitors WHERE site_id=$1 AND visitor_id=$2),$4),$4,$4)
 		ON CONFLICT(site_id,visitor_id) DO UPDATE SET
 		user_id=CASE WHEN excluded.last_seen>=visitor_identities.last_seen THEN excluded.user_id ELSE visitor_identities.user_id END,
@@ -559,27 +643,48 @@ func updateVisitorIdentity(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, vis
 			ELSE excluded.linked_at
 		END,
 		last_seen=greatest(visitor_identities.last_seen,excluded.last_seen),
-		confidence=1.000,source='identify',updated_at=now()`, siteID, visitorID, userID, eventTime)
+		confidence=1.000,source='identify',updated_at=now()
+		RETURNING user_id,coalesce((SELECT user_id FROM previous),'')`, siteID, visitorID, userID, eventTime).Scan(&current, &previous)
 	if err != nil {
 		return err
 	}
+	// The link did not move, so every summary row already names this user:
+	// rows written before the first link were repointed when it was made, and
+	// every row written since was written with the canonical user. This is the
+	// common case — a signed-in person producing one event after another — and
+	// it now costs one statement instead of six.
+	if previous == current {
+		return nil
+	}
 	// Identity is deterministic. Once a visitor is linked, all summaries expose
 	// the canonical user even for events that happened before identify().
-	if _, err = tx.Exec(ctx, `UPDATE visitors v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id`, siteID, visitorID); err != nil {
+	//
+	// Every identified event used to rewrite every one of the visitor's rows in
+	// all four tables even when nothing had changed, and the two daily tables had
+	// no index that starts with the visitor, so each statement read the whole
+	// site's daily rows. Ingestion slowed down with every day of history. Rows
+	// that already name the right user are now left alone, and migration 019
+	// gives the daily tables a (site_id, visitor_id) index.
+	if _, err = tx.Exec(ctx, `UPDATE visitors v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id AND v.user_id IS DISTINCT FROM i.user_id`, siteID, visitorID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE visitor_sessions v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id`, siteID, visitorID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE visitor_sessions v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id AND v.user_id IS DISTINCT FROM i.user_id`, siteID, visitorID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE daily_site_visitors v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id`, siteID, visitorID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE daily_site_visitors v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id AND v.user_id IS DISTINCT FROM i.user_id`, siteID, visitorID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE daily_site_sessions v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id`, siteID, visitorID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE daily_site_sessions v SET user_id=i.user_id,updated_at=now() FROM visitor_identities i WHERE v.site_id=$1 AND v.visitor_id=$2 AND i.site_id=v.site_id AND i.visitor_id=v.visitor_id AND v.user_id IS DISTINCT FROM i.user_id`, siteID, visitorID); err != nil {
 		return err
 	}
 	// A deterministic reassignment may leave the previous user without any
 	// linked visitors. Remove that unreachable profile in the same transaction.
-	_, err = tx.Exec(ctx, `DELETE FROM identified_users u WHERE u.site_id=$1 AND NOT EXISTS(SELECT 1 FROM visitor_identities i WHERE i.site_id=u.site_id AND i.user_id=u.user_id)`, siteID)
+	// This used to anti-join every profile of the site on every identified
+	// event; only the user the visitor just left can have become unreachable.
+	if previous == "" {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM identified_users u WHERE u.site_id=$1 AND u.user_id=$2 AND NOT EXISTS(SELECT 1 FROM visitor_identities i WHERE i.site_id=u.site_id AND i.user_id=u.user_id)`, siteID, previous)
 	return err
 }
 
@@ -599,7 +704,7 @@ func updateVisitor(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visitorID, 
 	return canonicalUserID, err
 }
 
-func updateIdentifiedUser(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visitorID, userID string, userProperties []byte, eventTime time.Time) error {
+func updateIdentifiedUser(ctx context.Context, tx execer, siteID uuid.UUID, visitorID, userID string, userProperties []byte, eventTime time.Time) error {
 	_, err := tx.Exec(ctx, `INSERT INTO identified_users(site_id,user_id,first_seen,last_seen,user_properties)
 		VALUES($1,$2,coalesce((SELECT first_seen FROM visitors WHERE site_id=$1 AND visitor_id=$3),$4),$4,$5)
 		ON CONFLICT(site_id,user_id) DO UPDATE SET
@@ -610,7 +715,7 @@ func updateIdentifiedUser(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visi
 	return err
 }
 
-func updateVisitorSession(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visitorID, sessionID, userID string, eventTime time.Time) error {
+func updateVisitorSession(ctx context.Context, tx execer, siteID uuid.UUID, visitorID, sessionID, userID string, eventTime time.Time) error {
 	_, err := tx.Exec(ctx, `INSERT INTO visitor_sessions(site_id,visitor_id,session_id,user_id,first_seen,last_seen)
 		VALUES($1,$2,$3,nullif($4,''),$5,$5)
 		ON CONFLICT(site_id,visitor_id,session_id) DO UPDATE SET
@@ -620,7 +725,7 @@ func updateVisitorSession(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, visi
 	return err
 }
 
-func updateDailyAggregates(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, environment, visitorID, sessionID, userID string, userProperties []byte, event model.IncomingEvent, eventTime time.Time, location *time.Location, conversion bool) error {
+func updateDailyAggregates(ctx context.Context, tx execer, siteID uuid.UUID, environment, visitorID, sessionID, userID string, userProperties []byte, event model.IncomingEvent, eventTime time.Time, location *time.Location, conversion bool) error {
 	local := eventTime.In(location)
 	eventDate := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 	if _, err := tx.Exec(ctx, `INSERT INTO daily_site_metrics(site_id,event_date,environment,events,page_views,conversions,revenue)
@@ -680,7 +785,7 @@ func eventRevenue(event model.IncomingEvent) float64 {
 	return 0
 }
 
-func updateSession(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, request model.CollectRequest, event model.IncomingEvent, eventTime time.Time, userID, pageURL string, eventContext model.EventContext, sessionProperties map[string]any, conversion bool) error {
+func updateSession(ctx context.Context, tx execer, siteID uuid.UUID, request model.CollectRequest, event model.IncomingEvent, eventTime time.Time, userID, pageURL string, eventContext model.EventContext, sessionProperties map[string]any, conversion bool) error {
 	var page any
 	if event.Name == "page_view" && pageURL != "" {
 		page = pageURL
@@ -718,7 +823,7 @@ func updateSession(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, request mod
 	return err
 }
 
-func recordAcceptedQuality(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, p model.InboxPayload, event model.IncomingEvent, eventTime time.Time, location *time.Location, userID, networkName string) error {
+func recordAcceptedQuality(ctx context.Context, tx pgx.Tx, tally qualityTally, siteID uuid.UUID, p model.InboxPayload, event model.IncomingEvent, eventTime time.Time, location *time.Location, userID, networkName string) error {
 	local := eventTime.In(location)
 	late := int64(0)
 	if p.ReceivedUnix > 0 && time.UnixMilli(p.ReceivedUnix).Sub(eventTime) > time.Hour {
@@ -738,18 +843,25 @@ func recordAcceptedQuality(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, p m
 	if networkName == "External / Unclassified" {
 		unknownNetwork = 1
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO data_quality_daily(site_id,event_date,environment,event_name,accepted,late_events,missing_user_id,refused_user_id,missing_feature,unknown_network,pii_blocked,pii_detected)
-		VALUES($1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET accepted=data_quality_daily.accepted+1,late_events=data_quality_daily.late_events+excluded.late_events,missing_user_id=data_quality_daily.missing_user_id+excluded.missing_user_id,refused_user_id=data_quality_daily.refused_user_id+excluded.refused_user_id,missing_feature=data_quality_daily.missing_feature+excluded.missing_feature,unknown_network=data_quality_daily.unknown_network+excluded.unknown_network,pii_blocked=data_quality_daily.pii_blocked+excluded.pii_blocked,pii_detected=data_quality_daily.pii_detected+excluded.pii_detected,updated_at=now()`, siteID, local.Format("2006-01-02"), p.Request.Environment, event.Name, late, missingUser, refusedUser, missingFeature, unknownNetwork, p.PrivacyBlocked, p.PIIDetected)
-	if err != nil || late == 0 {
-		return err
+	counts := tally.row(siteID, local.Format("2006-01-02"), p.Request.Environment, event.Name)
+	counts.accepted++
+	counts.late += late
+	counts.missingUser += missingUser
+	counts.refusedUser += refusedUser
+	counts.missingFeature += missingFeature
+	counts.unknownNetwork += unknownNetwork
+	counts.piiBlocked += int64(p.PrivacyBlocked)
+	counts.piiDetected += int64(p.PIIDetected)
+	if late == 0 {
+		return nil
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO aggregate_jobs(site_id,environment,job_type,date_from,date_to,reason)
+	_, err := tx.Exec(ctx, `INSERT INTO aggregate_jobs(site_id,environment,job_type,date_from,date_to,reason)
 		VALUES($1,$2,'late_event',$3::date,$3::date,'event arrived more than one hour late')
 		ON CONFLICT(site_id,environment,date_from) WHERE job_type='late_event' AND status IN ('pending','running') DO NOTHING`, siteID, p.Request.Environment, local.Format("2006-01-02"))
 	return err
 }
 
-func recordCardinality(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, environment string, eventTime time.Time, location *time.Location, event model.IncomingEvent, pageURL, networkName string, limit int) error {
+func recordCardinality(ctx context.Context, tx pgx.Tx, state *jobState, batch *batchState, siteID uuid.UUID, environment string, eventTime time.Time, location *time.Location, event model.IncomingEvent, pageURL, networkName string, limit int) error {
 	values := map[string]string{
 		"event_name": event.Name, "page": pageURL, "network": networkName,
 		"feature": stringProperty(event.Properties, "feature"), "department": stringProperty(event.Properties, "department"),
@@ -762,6 +874,14 @@ func recordCardinality(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, environ
 			continue
 		}
 		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+		// A value this transaction has already written is already there, so
+		// the insert would change nothing. Most events repeat the event name,
+		// the network and the page of the event before them.
+		key := dimensionKey{siteID: siteID, date: date, environment: environment, dimension: dimension, hash: hash}
+		if batch.dimensions[key] || state.dimensions[key] {
+			continue
+		}
+		state.dimensions[key] = true
 		result, err := tx.Exec(ctx, `INSERT INTO data_quality_dimension_values(site_id,event_date,environment,dimension,value_hash) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, siteID, date, environment, dimension, hash)
 		if err != nil {
 			return err
@@ -769,12 +889,15 @@ func recordCardinality(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, environ
 		if result.RowsAffected() == 0 {
 			continue
 		}
+		// Only whether the count has just reached limit+1 matters, so the count
+		// stops there. Counting every distinct value of the day on every new one
+		// made a high-cardinality dimension cost more with each value it added.
 		var count int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM data_quality_dimension_values WHERE site_id=$1 AND event_date=$2 AND environment=$3 AND dimension=$4`, siteID, date, environment, dimension).Scan(&count); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM data_quality_dimension_values WHERE site_id=$1 AND event_date=$2 AND environment=$3 AND dimension=$4 LIMIT $5) counted`, siteID, date, environment, dimension, limit+2).Scan(&count); err != nil {
 			return err
 		}
 		if count == limit+1 {
-			_, _ = tx.Exec(ctx, `UPDATE data_quality_daily SET cardinality_violations=cardinality_violations+1,updated_at=now() WHERE site_id=$1 AND event_date=$2 AND environment=$3 AND event_name=$4`, siteID, date, environment, event.Name)
+			state.tally.row(siteID, date, environment, event.Name).cardinalityViolations++
 			_, _ = tx.Exec(ctx, `INSERT INTO data_quality_issues(site_id,environment,event_name,code,severity,message,sample) VALUES($1,$2,$3,'CARDINALITY_LIMIT','warning',$4,jsonb_build_object('dimension',$5,'limit',$6))`, siteID, environment, event.Name, fmt.Sprintf("%s exceeded the daily cardinality limit", dimension), dimension, limit)
 		}
 	}

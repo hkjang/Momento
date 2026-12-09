@@ -313,7 +313,7 @@ pg_restore -h db.internal -U momento -d momento --clean --if-exists momento-2026
 
 | 작업 | 주기 | 확인하는 곳 |
 | :--- | :--- | :--- |
-| Inbox → Raw Event 처리(Worker) | 100ms 폴링 | `관리 센터` 홈의 수신·대기·오류, `데이터 품질` |
+| Inbox → Raw Event 처리(Worker) | 100ms 폴링, 대기 작업이 한 batch(100건)를 채우면 비워질 때까지 연속 처리 | `관리 센터` 홈의 수신·대기·오류, `데이터 품질` |
 | 보존 정책 적용·재집계(Maintenance) | 15초 폴링, 보존은 매시간 | `보존 정책` 상단, `Analytics Engineering → Aggregate` |
 | 정기 배달(Automation) | 30초 폴링 | `Report · Action`의 Delivery Run |
 
