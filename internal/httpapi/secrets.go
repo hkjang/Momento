@@ -136,7 +136,7 @@ func (s *Server) revealMyKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"available": false, "name": name, "prefix": prefix, "reason": s.secretUnavailableReason(err)})
 		return
 	}
-	s.audit(r.Context(), &p, "api_key.reveal", "api_key", id.String(), map[string]any{"name": name}, clientIP(r))
+	s.audit(r.Context(), &p, "api_key.reveal", "api_key", id.String(), map[string]any{"name": name}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"available": true, "name": name, "prefix": prefix, "key": plain})
 }
 
@@ -174,7 +174,7 @@ func (s *Server) revealSiteKeys(w http.ResponseWriter, r *http.Request) {
 		out["server_api_key_reason"] = s.secretUnavailableReason(serverErr)
 	}
 	if trackingPlain != "" || serverPlain != "" {
-		s.audit(r.Context(), &p, "site.keys.reveal", "site", id.String(), map[string]any{"site_id": siteKey}, clientIP(r))
+		s.audit(r.Context(), &p, "site.keys.reveal", "site", id.String(), map[string]any{"site_id": siteKey}, s.clientIP(r))
 	}
 	writeJSON(w, 200, out)
 }
@@ -206,7 +206,7 @@ func (s *Server) rekeySecrets(w http.ResponseWriter, r *http.Request) {
 			// failed 0" here would report a complete rekey over a column this
 			// never managed to read, and the next key retirement would drop
 			// secrets nobody knew were still sealed with the old one.
-			s.audit(r.Context(), &p, "encryption.rekey", "setting", "encryption", map[string]any{"resealed": resealed, "failed": failed, "incomplete": target.table + "." + target.column}, clientIP(r))
+			s.audit(r.Context(), &p, "encryption.rekey", "setting", "encryption", map[string]any{"resealed": resealed, "failed": failed, "incomplete": target.table + "." + target.column}, s.clientIP(r))
 			writeError(w, 500, "REKEY_INCOMPLETE", fmt.Sprintf("resealed %d and failed %d before %s.%s could not be read: %v", resealed, failed, target.table, target.column, err))
 			return
 		}
@@ -216,7 +216,7 @@ func (s *Server) rekeySecrets(w http.ResponseWriter, r *http.Request) {
 	} else if bad {
 		failed++
 	}
-	s.audit(r.Context(), &p, "encryption.rekey", "setting", "encryption", map[string]any{"resealed": resealed, "failed": failed}, clientIP(r))
+	s.audit(r.Context(), &p, "encryption.rekey", "setting", "encryption", map[string]any{"resealed": resealed, "failed": failed}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"resealed": resealed, "failed": failed, "key_id": s.Secrets.KeyID()})
 }
 

@@ -126,7 +126,7 @@ func (s *Server) saveMetricGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "GOAL_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "metric_goal.save", "metric_goal", id.String(), map[string]any{"name": in.Name, "metric": in.MetricName}, clientIP(r))
+	s.audit(r.Context(), &p, "metric_goal.save", "metric_goal", id.String(), map[string]any{"name": in.Name, "metric": in.MetricName}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -352,7 +352,7 @@ func (s *Server) putQueryPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "POLICY_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "query_policy.update", "site", siteID.String(), in, clientIP(r))
+	s.audit(r.Context(), &p, "query_policy.update", "site", siteID.String(), in, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -466,7 +466,7 @@ func (s *Server) createAggregateJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "JOB_CREATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "aggregate.rebuild", "aggregate_job", id.String(), in, clientIP(r))
+	s.audit(r.Context(), &p, "aggregate.rebuild", "aggregate_job", id.String(), in, s.clientIP(r))
 	writeJSON(w, 202, map[string]any{"id": id, "status": "pending"})
 }
 
@@ -557,7 +557,7 @@ func (s *Server) saveAnnotation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "ANNOTATION_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "annotation.save", "analytics_annotation", id.String(), map[string]any{"kind": in.Kind, "title": in.Title}, clientIP(r))
+	s.audit(r.Context(), &p, "annotation.save", "analytics_annotation", id.String(), map[string]any{"kind": in.Kind, "title": in.Title}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -578,7 +578,7 @@ func (s *Server) deleteAnnotation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "annotation not found")
 		return
 	}
-	s.audit(r.Context(), &p, "annotation.delete", "analytics_annotation", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "annotation.delete", "analytics_annotation", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -935,7 +935,7 @@ func (s *Server) createPrivacyRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "REQUEST_CREATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "privacy_request.create", "privacy_request", id.String(), map[string]any{"request_type": in.RequestType, "identity_type": in.IdentityType}, clientIP(r))
+	s.audit(r.Context(), &p, "privacy_request.create", "privacy_request", id.String(), map[string]any{"request_type": in.RequestType, "identity_type": in.IdentityType}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id, "status": "pending"})
 }
 
@@ -968,7 +968,7 @@ func (s *Server) decidePrivacyRequest(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 409, "REQUEST_NOT_PENDING", "privacy request is not pending")
 			return
 		}
-		s.audit(r.Context(), &p, "privacy_request.reject", "privacy_request", id.String(), nil, clientIP(r))
+		s.audit(r.Context(), &p, "privacy_request.reject", "privacy_request", id.String(), nil, s.clientIP(r))
 		writeJSON(w, 200, map[string]string{"status": "rejected"})
 		return
 	}
@@ -977,7 +977,7 @@ func (s *Server) decidePrivacyRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "PRIVACY_REQUEST_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "privacy_request.complete", "privacy_request", id.String(), result, clientIP(r))
+	s.audit(r.Context(), &p, "privacy_request.complete", "privacy_request", id.String(), result, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"status": "completed", "result": result})
 }
 
@@ -1087,7 +1087,7 @@ func (s *Server) exportPrivacyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(r.Context(), &p, "privacy_request.export", "privacy_request", id.String(),
-		map[string]any{"format": "ndjson", "complete": true, "events": exported}, clientIP(r))
+		map[string]any{"format": "ndjson", "complete": true, "events": exported}, s.clientIP(r))
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="momento-privacy-%s.ndjson"`, id.String()))
 	w.Header().Set("X-Momento-Export-Completeness", "complete")

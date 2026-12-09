@@ -201,7 +201,7 @@ func (s *Server) saveWorkspaceJourney(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "JOURNEY_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "workspace_journey.save", "workspace_journey", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "workspace_journey.save", "workspace_journey", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -666,7 +666,7 @@ func (s *Server) saveFeatureFlag(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "FLAG_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "feature_flag.save", "feature_flag", id.String(), map[string]any{"flag_key": in.FlagKey}, clientIP(r))
+	s.audit(r.Context(), &p, "feature_flag.save", "feature_flag", id.String(), map[string]any{"flag_key": in.FlagKey}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -755,7 +755,7 @@ func (s *Server) saveExperiment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "EXPERIMENT_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "experiment.save", "experiment", id.String(), map[string]any{"experiment_key": in.ExperimentKey}, clientIP(r))
+	s.audit(r.Context(), &p, "experiment.save", "experiment", id.String(), map[string]any{"experiment_key": in.ExperimentKey}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 

@@ -129,7 +129,7 @@ func (s *Server) createSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "SEGMENT_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "segment.create", "segment", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "segment.create", "segment", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id})
 }
 
@@ -169,7 +169,7 @@ func (s *Server) updateSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "segment not found or not editable")
 		return
 	}
-	s.audit(r.Context(), &p, "segment.update", "segment", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "segment.update", "segment", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -185,7 +185,7 @@ func (s *Server) deleteSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "segment not found or not editable")
 		return
 	}
-	s.audit(r.Context(), &p, "segment.delete", "segment", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "segment.delete", "segment", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -266,7 +266,7 @@ func (s *Server) saveDimension(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "DIMENSION_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "dimension.save", "dimension", id.String(), map[string]any{"name": in.Name, "scope": in.Scope}, clientIP(r))
+	s.audit(r.Context(), &p, "dimension.save", "dimension", id.String(), map[string]any{"name": in.Name, "scope": in.Scope}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id, "query_name": "custom." + in.Name})
 }
 
@@ -282,7 +282,7 @@ func (s *Server) deleteDimension(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "dimension not found")
 		return
 	}
-	s.audit(r.Context(), &p, "dimension.delete", "dimension", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "dimension.delete", "dimension", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -367,7 +367,7 @@ func (s *Server) createSavedReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "REPORT_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "report.create", "saved_report", id.String(), map[string]any{"name": in.Name, "kind": in.Kind}, clientIP(r))
+	s.audit(r.Context(), &p, "report.create", "saved_report", id.String(), map[string]any{"name": in.Name, "kind": in.Kind}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id})
 }
 
@@ -398,7 +398,7 @@ func (s *Server) updateSavedReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "report not found or not editable")
 		return
 	}
-	s.audit(r.Context(), &p, "report.update", "saved_report", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "report.update", "saved_report", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -414,6 +414,6 @@ func (s *Server) deleteSavedReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "report not found or not editable")
 		return
 	}
-	s.audit(r.Context(), &p, "report.delete", "saved_report", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "report.delete", "saved_report", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }

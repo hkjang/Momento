@@ -2,11 +2,11 @@ module github.com/hkjang/Momento
 
 go 1.26.0
 
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	github.com/coreos/go-oidc/v3 v3.16.0
-	github.com/go-chi/chi/v5 v5.2.3
+	github.com/go-chi/chi/v5 v5.3.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
 	golang.org/x/crypto v0.42.0

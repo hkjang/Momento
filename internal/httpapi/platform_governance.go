@@ -106,7 +106,7 @@ func (s *Server) putEnvironment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "ENVIRONMENT_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "environment.update", "site_environment", siteID.String()+":"+name, map[string]any{"contract_mode": in.ContractMode, "cardinality_limit": in.CardinalityLimit, "active": active}, clientIP(r))
+	s.audit(r.Context(), &p, "environment.update", "site_environment", siteID.String()+":"+name, map[string]any{"contract_mode": in.ContractMode, "cardinality_limit": in.CardinalityLimit, "active": active}, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -213,7 +213,7 @@ func (s *Server) createEventContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "CONTRACT_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "event_contract.create", "event_contract", fmt.Sprintf("%s:%d", in.EventName, version), map[string]any{"active": in.Activate}, clientIP(r))
+	s.audit(r.Context(), &p, "event_contract.create", "event_contract", fmt.Sprintf("%s:%d", in.EventName, version), map[string]any{"active": in.Activate}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"event_name": in.EventName, "version": version, "status": status})
 }
 
@@ -255,7 +255,7 @@ func (s *Server) activateEventContract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "CONTRACT_ACTIVATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "event_contract.activate", "event_contract", fmt.Sprintf("%s:%d", eventName, version), nil, clientIP(r))
+	s.audit(r.Context(), &p, "event_contract.activate", "event_contract", fmt.Sprintf("%s:%d", eventName, version), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"activated": true})
 }
 
@@ -497,7 +497,7 @@ func (s *Server) saveSemanticMetric(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "METRIC_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "semantic_metric.save", "semantic_metric", id.String(), map[string]any{"name": in.Name, "version": version}, clientIP(r))
+	s.audit(r.Context(), &p, "semantic_metric.save", "semantic_metric", id.String(), map[string]any{"name": in.Name, "version": version}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id, "definition_version": version})
 }
 

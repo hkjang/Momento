@@ -71,7 +71,7 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "UPDATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "profile.update", "user", p.ID.String(), map[string]any{"password_changed": newHash != nil}, clientIP(r))
+	s.audit(r.Context(), &p, "profile.update", "user", p.ID.String(), map[string]any{"password_changed": newHash != nil}, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -132,7 +132,7 @@ func (s *Server) createMyKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "KEY_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "api_key.create", "api_key", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "api_key.create", "api_key", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id, "key": plain, "prefix": prefix, "recoverable": s.Secrets.Enabled(), "message": keyStorageMessage(s.Secrets.Enabled())})
 }
 func (s *Server) deleteMyKey(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +147,7 @@ func (s *Server) deleteMyKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "key not found")
 		return
 	}
-	s.audit(r.Context(), &p, "api_key.revoke", "api_key", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "api_key.revoke", "api_key", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -181,7 +181,7 @@ func (s *Server) rotateMyKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "KEY_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "api_key.rotate", "api_key", newID.String(), map[string]any{"replaces": oldID}, clientIP(r))
+	s.audit(r.Context(), &p, "api_key.rotate", "api_key", newID.String(), map[string]any{"replaces": oldID}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": newID, "key": plain, "prefix": prefix, "recoverable": s.Secrets.Enabled(), "message": "The previous key is revoked. " + keyStorageMessage(s.Secrets.Enabled())})
 }
 
@@ -282,7 +282,7 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		($1,'conversions','Conversions','전환 이벤트 수','{"type":"count","conversion":true}','number'),
 		($1,'conversion_users','Conversion Users','전환 사용자 수','{"type":"unique_users","conversion":true}','number'),
 		($1,'revenue','Revenue','구매 매출 합계','{"type":"sum","event_name":"purchase","property":"value","fallback_property":"revenue"}','currency') ON CONFLICT DO NOTHING`, id)
-	s.audit(r.Context(), &p, "site.create", "site", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "site.create", "site", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	endpoint := s.publicURL(r.Context(), r)
 	writeJSON(w, 201, map[string]any{
 		"id":                 id,
@@ -377,7 +377,7 @@ func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "SITE_UPDATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "site.update", "site", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "site.update", "site", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
@@ -400,7 +400,7 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "CONFIRMATION_REQUIRED", "confirm query parameter must exactly match the Site ID")
 		return
 	}
-	s.audit(r.Context(), &p, "site.delete", "site", id.String(), map[string]any{"site_id": key}, clientIP(r))
+	s.audit(r.Context(), &p, "site.delete", "site", id.String(), map[string]any{"site_id": key}, s.clientIP(r))
 	if _, err := s.DB.Exec(r.Context(), `DELETE FROM sites WHERE id=$1`, id); err != nil {
 		writeError(w, 500, "DELETE_FAILED", err.Error())
 		return
@@ -424,7 +424,7 @@ func (s *Server) rotateSiteKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "site not found")
 		return
 	}
-	s.audit(r.Context(), &p, "site.key.rotate", "site", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "site.key.rotate", "site", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"tracking_key": plain, "recoverable": s.Secrets.Enabled(), "message": "The previous key is invalid. " + keyStorageMessage(s.Secrets.Enabled())})
 }
 func (s *Server) rotateServerKey(w http.ResponseWriter, r *http.Request) {
@@ -444,7 +444,7 @@ func (s *Server) rotateServerKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "site not found")
 		return
 	}
-	s.audit(r.Context(), &p, "site.server_key.rotate", "site", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "site.server_key.rotate", "site", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"server_api_key": plain, "recoverable": s.Secrets.Enabled(), "message": "The previous server key is invalid. " + keyStorageMessage(s.Secrets.Enabled())})
 }
 func (s *Server) trackingCode(w http.ResponseWriter, r *http.Request) {
@@ -644,7 +644,7 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 		// public_url and the extra connect origins both shape the console CSP.
 		s.reloadSecurity(r.Context())
 	}
-	s.audit(r.Context(), &p, "setting.update", "setting", key, map[string]any{"group": key}, clientIP(r))
+	s.audit(r.Context(), &p, "setting.update", "setting", key, map[string]any{"group": key}, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 func validateAdminSetting(key string, value map[string]any) error {
@@ -859,7 +859,7 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "NETWORK_CREATE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "network.create", "network", id.String(), map[string]any{"cidr": cidr}, clientIP(r))
+	s.audit(r.Context(), &p, "network.create", "network", id.String(), map[string]any{"cidr": cidr}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id})
 }
 func (s *Server) deleteNetwork(w http.ResponseWriter, r *http.Request) {
@@ -874,7 +874,7 @@ func (s *Server) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "network not found")
 		return
 	}
-	s.audit(r.Context(), &p, "network.delete", "network", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "network.delete", "network", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -954,7 +954,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	if in.Role != "super_admin" && in.Role != "organization_admin" {
 		_, _ = s.DB.Exec(r.Context(), `INSERT INTO user_workspace_roles(user_id,workspace_id,role) SELECT $1,id,$2 FROM workspaces ORDER BY created_at LIMIT 1 ON CONFLICT(user_id,workspace_id) DO UPDATE SET role=excluded.role`, id, in.Role)
 	}
-	s.audit(r.Context(), &p, "user.create", "user", id.String(), map[string]any{"email": in.Email, "role": in.Role}, clientIP(r))
+	s.audit(r.Context(), &p, "user.create", "user", id.String(), map[string]any{"email": in.Email, "role": in.Role}, s.clientIP(r))
 	writeJSON(w, 201, map[string]any{"id": id})
 }
 func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
@@ -1054,7 +1054,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_, _ = s.DB.Exec(r.Context(), `INSERT INTO user_workspace_roles(user_id,workspace_id,role) SELECT $1,id,$2 FROM workspaces ORDER BY created_at LIMIT 1 ON CONFLICT(user_id,workspace_id) DO UPDATE SET role=excluded.role`, id, in.Role)
 	}
-	s.audit(r.Context(), &p, "user.update", "user", id.String(), map[string]any{"role": in.Role, "password_reset": newHash != nil}, clientIP(r))
+	s.audit(r.Context(), &p, "user.update", "user", id.String(), map[string]any{"role": in.Role, "password_reset": newHash != nil}, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
@@ -1294,7 +1294,7 @@ func (s *Server) deleteAnalyticsData(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "DELETE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "analytics.delete", "raw_event", in.SiteID, map[string]any{"mode": in.Mode, "value": in.Value, "affected": tag.RowsAffected()}, clientIP(r))
+	s.audit(r.Context(), &p, "analytics.delete", "raw_event", in.SiteID, map[string]any{"mode": in.Mode, "value": in.Value, "affected": tag.RowsAffected()}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"deleted_or_updated": tag.RowsAffected()})
 }
 
@@ -1477,7 +1477,7 @@ func (s *Server) upsertEventDefinition(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "DEFINITION_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "event_definition.save", "event_definition", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "event_definition.save", "event_definition", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id, "version": version})
 }
 

@@ -128,7 +128,7 @@ func (s *Server) saveBusinessJourney(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "JOURNEY_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "business_journey.save", "business_journey", id.String(), map[string]any{"name": in.Name}, clientIP(r))
+	s.audit(r.Context(), &p, "business_journey.save", "business_journey", id.String(), map[string]any{"name": in.Name}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -149,7 +149,7 @@ func (s *Server) deleteBusinessJourney(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "journey not found")
 		return
 	}
-	s.audit(r.Context(), &p, "business_journey.delete", "business_journey", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "business_journey.delete", "business_journey", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -313,7 +313,7 @@ func (s *Server) saveAdoptionTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "TARGET_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "adoption_target.save", "adoption_target", id.String(), map[string]any{"feature": in.Feature, "eligible_users": in.Eligible}, clientIP(r))
+	s.audit(r.Context(), &p, "adoption_target.save", "adoption_target", id.String(), map[string]any{"feature": in.Feature, "eligible_users": in.Eligible}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -330,7 +330,7 @@ func (s *Server) deleteAdoptionTarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "target not found")
 		return
 	}
-	s.audit(r.Context(), &p, "adoption_target.delete", "adoption_target", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "adoption_target.delete", "adoption_target", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 

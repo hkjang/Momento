@@ -296,6 +296,22 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		if !strings.HasPrefix(r.URL.Path, "/collect/") {
 			w.Header().Set("Content-Security-Policy", contentSecurityPolicy(s.consoleConnectOrigins()))
+			// The console never needs a window it opened, or one that opened
+			// it, to reach into it.
+			w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		}
+		// API answers carry people's activity, keys and settings. Without an
+		// explicit directive a browser or an intermediate proxy may keep them
+		// on disk after the session ends. A handler that wants to be cached
+		// (the OAuth metadata) sets its own header and replaces this one.
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		// Only over a connection the server itself, or a trusted proxy, says
+		// is TLS: sent over plain HTTP the header would be ignored, and an
+		// installation still on HTTP must not be pinned to HTTPS by accident.
+		if s.requestSecure(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		next.ServeHTTP(w, r)
 	})

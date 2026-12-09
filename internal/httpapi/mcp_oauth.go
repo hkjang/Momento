@@ -390,7 +390,7 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 		if cfg.active() && !strings.HasPrefix(token, auth.KeyPrefix) && auth.LooksLikeJWT(token) {
 			p, refusal := s.oauthPrincipal(r.Context(), cfg, token)
 			if refusal != nil {
-				s.warn("mcp sso token refused", "reason", refusal.message, "error", refusal.cause, "client_ip", clientIP(r), "request_id", middleware.GetReqID(r.Context()))
+				s.warn("mcp sso token refused", "reason", refusal.message, "error", refusal.cause, "client_ip", s.clientIP(r), "request_id", middleware.GetReqID(r.Context()))
 				s.mcpChallenge(w, cfg, true)
 				writeError(w, 401, "UNAUTHENTICATED", refusal.message)
 				return

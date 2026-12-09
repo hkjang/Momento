@@ -129,7 +129,7 @@ func (s *Server) saveDeliveryChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "CHANNEL_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "delivery_channel.save", "delivery_channel", id.String(), map[string]any{"name": in.Name, "type": in.ChannelType}, clientIP(r))
+	s.audit(r.Context(), &p, "delivery_channel.save", "delivery_channel", id.String(), map[string]any{"name": in.Name, "type": in.ChannelType}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id, "headers_stored": in.Headers != nil})
 }
 
@@ -150,7 +150,7 @@ func (s *Server) deleteDeliveryChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "channel not found or is in use")
 		return
 	}
-	s.audit(r.Context(), &p, "delivery_channel.delete", "delivery_channel", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "delivery_channel.delete", "delivery_channel", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -258,7 +258,7 @@ func (s *Server) saveScheduledReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "SCHEDULE_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "scheduled_report.save", "scheduled_report", id.String(), map[string]any{"name": in.Name, "kind": in.ReportKind}, clientIP(r))
+	s.audit(r.Context(), &p, "scheduled_report.save", "scheduled_report", id.String(), map[string]any{"name": in.Name, "kind": in.ReportKind}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -275,7 +275,7 @@ func (s *Server) deleteScheduledReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "schedule not found")
 		return
 	}
-	s.audit(r.Context(), &p, "scheduled_report.delete", "scheduled_report", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "scheduled_report.delete", "scheduled_report", id.String(), nil, s.clientIP(r))
 	w.WriteHeader(204)
 }
 
@@ -297,7 +297,7 @@ func (s *Server) runScheduledReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 502, "DELIVERY_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "scheduled_report.run", "scheduled_report", id.String(), nil, clientIP(r))
+	s.audit(r.Context(), &p, "scheduled_report.run", "scheduled_report", id.String(), nil, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"delivered": true})
 }
 

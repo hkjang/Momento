@@ -31,6 +31,10 @@ const PoolSize = 32
 // sort node, so it is deliberately modest rather than generous.
 const analyticalWorkMem = "32MB"
 
+// idleTransactionTimeout bounds how long a connection may sit inside an open
+// transaction without running a statement.
+const idleTransactionTimeout = "10min"
+
 func Open(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -43,7 +47,14 @@ func Open(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	}
 	cfg.MinConns = 2
 	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		_, err := conn.Exec(ctx, "SET work_mem = '"+analyticalWorkMem+"'")
+		// A transaction left open by a request that died half way holds its
+		// row locks until the connection closes, and the collector and worker
+		// queue behind them. No code path here sits idle inside a transaction
+		// for anywhere near this long, so the server ends such a session rather
+		// than letting it stall ingestion indefinitely. Both settings travel in
+		// one round trip, because a report opens connections in parallel and
+		// waits for the slowest.
+		_, err := conn.Exec(ctx, "SET work_mem = '"+analyticalWorkMem+"'; SET idle_in_transaction_session_timeout = '"+idleTransactionTimeout+"'")
 		return err
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)

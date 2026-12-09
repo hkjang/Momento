@@ -274,3 +274,65 @@ func TestLoginRateLimitUsesTheTrustedProxyClientIP(t *testing.T) {
 		}
 	})
 }
+
+func TestSecurityHeadersKeepAPIAnswersOutOfCaches(t *testing.T) {
+	t.Parallel()
+
+	server := &Server{}
+	handler := server.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+	api := httptest.NewRecorder()
+	handler.ServeHTTP(api, httptest.NewRequest(http.MethodGet, "/api/v1/sites", nil))
+	if got := api.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("API Cache-Control = %q, want no-store", got)
+	}
+	if got := api.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Fatalf("Cross-Origin-Opener-Policy = %q, want same-origin", got)
+	}
+
+	// The console's own assets keep their caching rules.
+	asset := httptest.NewRecorder()
+	handler.ServeHTTP(asset, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+	if got := asset.Header().Get("Cache-Control"); got != "" {
+		t.Fatalf("asset Cache-Control = %q, want none from the middleware", got)
+	}
+
+	// A handler that wants to be cached replaces the default.
+	cached := server.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.WriteHeader(http.StatusOK)
+	}))
+	metadata := httptest.NewRecorder()
+	cached.ServeHTTP(metadata, httptest.NewRequest(http.MethodGet, "/api/v1/mcp/metadata", nil))
+	if got := metadata.Header().Get("Cache-Control"); got != "public, max-age=300" {
+		t.Fatalf("handler Cache-Control = %q, want the handler's own", got)
+	}
+}
+
+func TestSecurityHeadersSendHSTSOnlyOverTLS(t *testing.T) {
+	t.Parallel()
+
+	server := &Server{}
+	handler := server.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+	plain := httptest.NewRecorder()
+	handler.ServeHTTP(plain, httptest.NewRequest(http.MethodGet, "http://momento.internal/", nil))
+	if got := plain.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("plain HTTP carried HSTS %q", got)
+	}
+
+	// A forwarded proto from an untrusted address is not believed.
+	spoofed := httptest.NewRequest(http.MethodGet, "http://momento.internal/", nil)
+	spoofed.Header.Set("X-Forwarded-Proto", "https")
+	forged := httptest.NewRecorder()
+	handler.ServeHTTP(forged, spoofed)
+	if got := forged.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("untrusted X-Forwarded-Proto produced HSTS %q", got)
+	}
+
+	secure := httptest.NewRecorder()
+	handler.ServeHTTP(secure, httptest.NewRequest(http.MethodGet, "https://momento.internal/", nil))
+	if got := secure.Header().Get("Strict-Transport-Security"); got == "" {
+		t.Fatal("a TLS request must carry HSTS")
+	}
+}

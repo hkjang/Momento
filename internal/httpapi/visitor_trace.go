@@ -281,7 +281,7 @@ func (s *Server) visitorTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := auth.FromContext(r.Context())
 	// Looking at one person's activity is an individual-level lookup, so it is audited.
-	s.audit(r.Context(), &p, "visitor.timeline.view", "visitor", subject.VisitorID, map[string]any{"user_id": subject.UserID, "scope": subject.Scope, "visitors": len(subject.VisitorIDs)}, clientIP(r))
+	s.audit(r.Context(), &p, "visitor.timeline.view", "visitor", subject.VisitorID, map[string]any{"user_id": subject.UserID, "scope": subject.Scope, "visitors": len(subject.VisitorIDs)}, s.clientIP(r))
 	writeJSON(w, 200, map[string]any{
 		"visitor_id":         subject.VisitorID,
 		"user_id":            nullableUser(subject.UserID),

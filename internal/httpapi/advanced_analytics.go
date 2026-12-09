@@ -117,7 +117,7 @@ func (s *Server) putRetentionPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "RETENTION_SAVE_FAILED", err.Error())
 		return
 	}
-	s.audit(r.Context(), &p, "retention.update", "site", siteID.String(), map[string]any{"raw_event_months": in.RawEventMonths, "session_months": in.SessionMonths}, clientIP(r))
+	s.audit(r.Context(), &p, "retention.update", "site", siteID.String(), map[string]any{"raw_event_months": in.RawEventMonths, "session_months": in.SessionMonths}, s.clientIP(r))
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }
 
