@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.34.66
+
+- **이력이 쌓일수록 적재가 느려지던 원인을 없앴습니다.** `user_id` 를 실은 Event 하나마다 Worker 가 사이트 전체를 읽는 문장 세 개를 실행했습니다 — 연결 사용자 전파 UPDATE 가 바뀐 것이 없어도 방문자의 모든 요약 행을 다시 썼고, `daily_site_visitors`·`daily_site_sessions` 에는 `(site_id, visitor_id)` 로 시작하는 인덱스가 없어 매번 일별 행 전체를 순차 스캔했으며, 고아 프로필 정리가 사이트의 `identified_users` 전체를 anti-join 했습니다. 이제 연결이 그대로면 전파를 건너뛰고, 바뀌었을 때만 다른 이름을 적은 행을 고치며, 떠난 사용자 한 명만 정리합니다. 200만 Event 사이트에서 식별 Event 처리량이 **초당 3건에서 약 340건**이 되었습니다.
+- **수집 요청이 Worker 의 batch 가 끝나기를 기다리지 않습니다.** Collector 와 Worker 가 같은 `data_quality_daily` 카운터 행을 갱신하는데, Worker 가 batch 의 첫 Event 부터 commit 까지 그 행 잠금을 쥐고 있어 백로그가 클수록 `POST /collect/v1/events` 가 느려졌습니다. Worker 는 카운터를 메모리에 모았다가 commit 직전에 한 번씩 쓰고, Collector 는 Event 마다가 아니라 Event 이름마다 한 번 씁니다. 두 쪽 모두 정해진 순서로 잠가 교착을 만들지 않습니다.
+- Worker 가 꽉 찬 batch(100건) 뒤에는 다음 100ms tick 을 기다리지 않고 이어서 처리합니다. 요약 upsert 일곱 개를 한 번의 왕복으로 보내고, batch 안에서 이미 기록한 cardinality 값과 전환 정의는 다시 묻지 않습니다.
+- 지연 Event 재집계(`late_event`)가 하루치를 다시 만들 때 사이트 전체 이력을 세 번 읽던 것을 그 날의 시간 범위로 좁혔고, Frustration·Search 보고서의 대상 집단 집계는 그 보고서가 쓰는 Event 만 읽습니다(결과는 같습니다).
+- **마이그레이션 `019_ingest_indexes.sql`** 이 인덱스 네 개를 만듭니다. 기동 시 자동으로 적용되며, 일별 요약 테이블이 큰 설치에서는 첫 기동이 인덱스 생성 시간만큼 길어지고 그동안 해당 테이블 쓰기가 대기합니다.
+- **보안:** 감사 기록 54곳이 로그인과 같은 신뢰 프록시 인식 판독기로 접속자 IP 를 적습니다(`trusted_proxy_cidrs` 가 비어 있으면 값은 같습니다). `/api/` 응답에 `Cache-Control: no-store`, 콘솔에 `Cross-Origin-Opener-Policy: same-origin`, TLS 요청에만 HSTS 를 보냅니다. 연결마다 `idle_in_transaction_session_timeout = 10min` 을 겁니다. Go toolchain·빌더 이미지를 1.26.12 로 올려 GO-2026-6859(HTTP/1 서버 크래시)를, 라우터 `go-chi/chi` 를 v5.3.0 으로 올려 그 권고 네 건을 없앴습니다.
+- 화면 구성, API 의 요청·응답 본문, 설정 항목은 바뀌지 않았습니다.
+
 ## v0.34.65
 
 - **리버스 프록시 뒤에서 로그인 속도 제한이 설치 전체를 한 덩어리로 세던 것을 고쳤습니다.** `login` 핸들러가 제한 키에 원시 `RemoteAddr` 판독기 `clientIP(r)` 를 써서, 안내된 nginx 배치에서는 모든 로그인 시도가 **프록시 주소 하나**로 묶였습니다 — `newRateLimiter(10)` 의 분당 10회가 IP 별이 아니라 설치 전체의 합계가 되어, 한 사람의 실패 10번이 전 직원의 로그인을 1분간 429 `RATE_LIMITED` 로 막는 한편 개별 출처에 대한 brute-force 제한으로는 동작하지 않았습니다. 이제 collector 와 같은 신뢰 프록시 인식 `s.clientIP(r)` 를 씁니다. `docs/ADMIN_GUIDE.md` 가 이 429 에 대해 안내해 온 「프록시 뒤에서 모든 사용자가 한 IP로 보이면 `trusted_proxy_cidrs` 를 설정합니다」가 이 릴리스에서 처음으로 사실이 됩니다.
