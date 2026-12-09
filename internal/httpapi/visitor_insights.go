@@ -24,7 +24,7 @@ func (s *Server) visitorInsights(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "INVALID_TIMEZONE", err.Error())
 		return
 	}
-	previousFrom, previousTo := previousDateRange(from, to, location)
+	previousFrom, previousTo, partial := comparisonRange(from, to, location)
 	ctx, cancel := s.analyticalContext(r)
 	defer cancel()
 	report, err := insight.New(s.DB).Build(ctx, siteID, requestEnvironment(r), from, to, previousFrom, previousTo)
@@ -33,5 +33,6 @@ func (s *Server) visitorInsights(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report["timezone"] = timezone
+	report["comparison_partial"] = partial
 	writeJSON(w, 200, report)
 }

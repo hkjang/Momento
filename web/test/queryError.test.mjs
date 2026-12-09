@@ -101,13 +101,19 @@ test("느린 조회는 제한에 닿기 전에 상황을 알린다", () => {
 test("기간 줄이기는 더 짧은 선택지가 있을 때만 제안한다", async () => {
   const { narrowerRange } = await import("../src/components/queryError.ts");
   assert.equal(narrowerRange(90), 30);
-  assert.equal(narrowerRange(30), 7);
-  assert.equal(narrowerRange(7), null, "가장 짧은 기간에서는 줄일 곳이 없다");
+  // 30일 다음 선택지는 28일이지만, 제한 시간을 넘긴 조회가 이틀 줄인다고 끝나지는
+  // 않는다. 절반 이하인 가장 긴 선택지로 내려간다.
+  assert.equal(narrowerRange(30), 14);
+  assert.equal(narrowerRange(14), 7);
+  assert.equal(narrowerRange(7), 3);
+  assert.equal(narrowerRange(4), 3, "절반 이하가 없으면 바로 아래 선택지");
+  assert.equal(narrowerRange(3), null, "가장 짧은 기간에서는 줄일 곳이 없다");
   assert.equal(
-    narrowerRange(14),
-    7,
+    narrowerRange(10),
+    4,
     "선택지에 없는 값에서도 더 짧은 쪽으로 내려간다",
   );
+  assert.equal(narrowerRange(60, [30, 60, 90]), 30, "화면이 준 선택지를 따른다");
 });
 
 test("정책이 허용하지 않는 기간은 선택지에 넣지 않는다", async () => {

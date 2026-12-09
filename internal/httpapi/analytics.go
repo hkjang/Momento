@@ -155,8 +155,21 @@ func (s *Server) parseDateRange(ctx context.Context, siteID uuid.UUID, fromValue
 	return from.UTC(), to.UTC(), nil
 }
 
+// previousDateRange is the period a screen compares with. When the requested
+// period runs to the end of today the comparison stops at the same point of the
+// previous period, so a day in progress is not set against a finished one; see
+// insight.ComparableRange.
 func previousDateRange(from, to time.Time, location *time.Location) (time.Time, time.Time) {
-	return insight.PreviousRange(from, to, location)
+	previousFrom, previousTo, _ := comparisonRange(from, to, location)
+	return previousFrom, previousTo
+}
+
+// The point of comparison is taken to the minute. Two reads of the same report a
+// moment apart are the same answer — the compression check reads a report twice
+// and compares the documents, and a cache would too — and a second's precision
+// says nothing a person comparing two periods can use.
+func comparisonRange(from, to time.Time, location *time.Location) (time.Time, time.Time, bool) {
+	return insight.ComparableRange(from, to, time.Now().Truncate(time.Minute), location)
 }
 
 func localDateBucketRange(from, to time.Time, location *time.Location) (time.Time, time.Time, bool) {
@@ -242,11 +255,12 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, "INVALID_TIMEZONE", err.Error())
 		return
 	}
-	previousFrom, previousTo := previousDateRange(from, to, location)
+	previousFrom, previousTo, partial := comparisonRange(from, to, location)
 	// The period, the comparison period and the trend are independent reads. Run
 	// one after another the landing screen waits for the sum of all three.
 	var current, previous metricSet
 	var trend []map[string]any
+	granularity := trendGranularity(r.URL.Query().Get("granularity"), from, to, location)
 	ctx, cancel := s.analyticalContext(r)
 	defer cancel()
 	err = insight.RunParallel(ctx, insight.QueryConcurrency,
@@ -262,23 +276,65 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		},
 		func(stepCtx context.Context) error {
 			var stepErr error
-			trend, stepErr = s.overviewTrend(stepCtx, siteID, environment, timezone, from, to, location)
+			trend, stepErr = s.overviewTrend(stepCtx, siteID, environment, timezone, granularity, from, to, location)
 			return stepErr
 		})
 	if err != nil {
 		writeQueryError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"from": from, "to": to, "timezone": timezone, "environment": environment, "current": metricMap(current), "previous": metricMap(previous), "trend": trend})
+	writeJSON(w, 200, map[string]any{"from": from, "to": to, "timezone": timezone, "environment": environment, "current": metricMap(current), "previous": metricMap(previous), "previous_from": previousFrom, "previous_to": previousTo, "comparison_partial": partial, "granularity": granularity, "trend": trend})
 }
 
-// overviewTrend reads the daily series, from the rollups when the range lines up
+// hourlyTrendDays is the longest period the overview draws by the hour. Three
+// or four days drawn by the day is three or four points — not a trend — while
+// a week by the hour is 168, which a chart still reads comfortably.
+const hourlyTrendDays = 7
+
+// trendGranularity decides how the overview series is bucketed. The series has
+// always been daily and API callers read it by date, so that stays the default;
+// a caller asks for granularity=hour (or auto, which the console sends) and gets
+// hours when the period is a week or shorter. The answer says which it got.
+func trendGranularity(requested string, from, to time.Time, location *time.Location) string {
+	if requested != "hour" && requested != "auto" {
+		return "day"
+	}
+	if dateFrom, dateTo, daily := localDateBucketRange(from, to, location); daily && dateTo.Sub(dateFrom) <= hourlyTrendDays*24*time.Hour {
+		return "hour"
+	}
+	return "day"
+}
+
+// overviewTrend reads the series the overview chart draws: by the hour for a
+// short period, by the day otherwise — from the rollups when the range lines up
 // with local dates and from the events when it does not.
-func (s *Server) overviewTrend(ctx context.Context, siteID uuid.UUID, environment, timezone string, from, to time.Time, location *time.Location) ([]map[string]any, error) {
+//
+// Every bucket of the period is present. A day or an hour with no events used
+// to be missing from the answer, and the chart joined its neighbours across
+// the gap, so a night with no traffic or an outage day read as a smooth line.
+// It now reads as zero. Hours that have not happened yet are left out, so the
+// line stops at now instead of falling to zero for the rest of today.
+func (s *Server) overviewTrend(ctx context.Context, siteID uuid.UUID, environment, timezone, granularity string, from, to time.Time, location *time.Location) ([]map[string]any, error) {
 	var rows pgx.Rows
 	var err error
-	if dateFrom, dateTo, daily := localDateBucketRange(from, to, location); daily {
-		rows, err = s.DB.Query(ctx, `WITH visitor_counts AS (
+	dateFrom, dateTo, daily := localDateBucketRange(from, to, location)
+	switch {
+	case granularity == "hour":
+		rows, err = s.DB.Query(ctx, `WITH buckets AS (
+			SELECT generate_series($2::timestamptz AT TIME ZONE $4,
+				least($3::timestamptz AT TIME ZONE $4, date_trunc('hour', now() AT TIME ZONE $4) + interval '1 hour') - interval '1 hour',
+				interval '1 hour') bucket
+		), counts AS (
+			SELECT date_trunc('hour', event_timestamp AT TIME ZONE $4) bucket,count(DISTINCT entity_id) users,count(DISTINCT session_id) sessions,
+				count(*) FILTER(WHERE event_name='page_view') page_views,count(*) events,count(*) FILTER(WHERE is_conversion) conversions
+			FROM analytics_events WHERE site_id=$1 AND environment=$5 AND event_timestamp >= $2 AND event_timestamp < $3 GROUP BY 1
+		)
+		SELECT to_char(b.bucket,'YYYY-MM-DD"T"HH24:00'),coalesce(c.users,0),coalesce(c.sessions,0),coalesce(c.page_views,0),coalesce(c.events,0),coalesce(c.conversions,0)
+		FROM buckets b LEFT JOIN counts c USING(bucket) ORDER BY b.bucket`, siteID, from, to, timezone, environment)
+	case daily:
+		rows, err = s.DB.Query(ctx, `WITH days AS (
+			SELECT generate_series($2::date, $3::date - 1, interval '1 day')::date event_date
+		), visitor_counts AS (
 			SELECT d.event_date,count(DISTINCT coalesce('u:'||i.user_id,'v:'||d.visitor_id)) users
 			FROM daily_site_visitors d LEFT JOIN visitor_identities i ON i.site_id=d.site_id AND i.visitor_id=d.visitor_id
 			WHERE d.site_id=$1 AND d.environment=$4 AND d.event_date >= $2::date AND d.event_date < $3::date GROUP BY d.event_date
@@ -286,10 +342,11 @@ func (s *Server) overviewTrend(ctx context.Context, siteID uuid.UUID, environmen
 			SELECT event_date,count(DISTINCT session_id) sessions FROM daily_site_sessions
 			WHERE site_id=$1 AND environment=$4 AND event_date >= $2::date AND event_date < $3::date GROUP BY event_date
 		)
-		SELECT to_char(m.event_date,'YYYY-MM-DD'),coalesce(v.users,0),coalesce(ss.sessions,0),m.page_views,m.events,m.conversions
-		FROM daily_site_metrics m LEFT JOIN visitor_counts v USING(event_date) LEFT JOIN session_counts ss USING(event_date)
-		WHERE m.site_id=$1 AND m.environment=$4 AND m.event_date >= $2::date AND m.event_date < $3::date ORDER BY m.event_date`, siteID, dateFrom, dateTo, environment)
-	} else {
+		SELECT to_char(days.event_date,'YYYY-MM-DD'),coalesce(v.users,0),coalesce(ss.sessions,0),coalesce(m.page_views,0),coalesce(m.events,0),coalesce(m.conversions,0)
+		FROM days LEFT JOIN daily_site_metrics m ON m.site_id=$1 AND m.environment=$4 AND m.event_date=days.event_date
+		LEFT JOIN visitor_counts v ON v.event_date=days.event_date LEFT JOIN session_counts ss ON ss.event_date=days.event_date
+		ORDER BY days.event_date`, siteID, dateFrom, dateTo, environment)
+	default:
 		rows, err = s.DB.Query(ctx, `SELECT to_char(event_timestamp AT TIME ZONE $4,'YYYY-MM-DD') AS bucket,count(DISTINCT entity_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name='page_view'),count(*),count(*) FILTER(WHERE is_conversion) FROM analytics_events WHERE site_id=$1 AND environment=$5 AND event_timestamp >= $2 AND event_timestamp < $3 GROUP BY 1 ORDER BY 1`, siteID, from, to, timezone, environment)
 	}
 	if err != nil {
@@ -298,12 +355,12 @@ func (s *Server) overviewTrend(ctx context.Context, siteID uuid.UUID, environmen
 	defer rows.Close()
 	trend := []map[string]any{}
 	for rows.Next() {
-		var day string
+		var bucket string
 		var users, sessions, views, events, conversions int64
-		if err := rows.Scan(&day, &users, &sessions, &views, &events, &conversions); err != nil {
+		if err := rows.Scan(&bucket, &users, &sessions, &views, &events, &conversions); err != nil {
 			return nil, err
 		}
-		trend = append(trend, map[string]any{"date": day, "users": users, "sessions": sessions, "page_views": views, "events": events, "conversions": conversions})
+		trend = append(trend, map[string]any{"date": bucket, "users": users, "sessions": sessions, "page_views": views, "events": events, "conversions": conversions})
 	}
 	return trend, rows.Err()
 }

@@ -108,8 +108,10 @@ test("인사이트 요약 Markdown은 결론과 근거를 함께 담는다", () 
 
   assert.match(markdown, /^# 방문자 인사이트 · 사내 포털 · PRD/);
   assert.ok(markdown.includes(report.headline));
-  assert.match(markdown, /분석 기간 2026-07-12 ~ 2026-08-11/);
-  assert.match(markdown, /비교 기간 2026-06-12 ~ 2026-07-12, Asia\/Seoul 기준/);
+  // from 은 서울 2026-07-13 00:00 의 UTC 순간이다. 앞 10글자를 자르던 시절에는
+  // 시작일이 하루 앞선 07-12 로 적혔다.
+  assert.match(markdown, /분석 기간 2026-07-13 ~ 2026-08-11/);
+  assert.match(markdown, /비교 기간 2026-06-13 ~ 2026-07-12, Asia\/Seoul 기준/);
 
   const findingIndex = markdown.indexOf("## 핵심 인사이트");
   const kpiIndex = markdown.indexOf("## 지표");

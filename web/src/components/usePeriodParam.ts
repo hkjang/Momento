@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   PERIOD_PARAM,
+  PERIOD_PRESETS,
   parsePeriod,
   parseRange,
   periodKey,
@@ -12,7 +13,7 @@ import {
 } from "./periodParam";
 
 // 분석 도구 모음(AnalysisToolbar)이 내주는 기간.
-export const TOOLBAR_PERIODS = [7, 30, 90] as const;
+export const TOOLBAR_PERIODS = PERIOD_PRESETS;
 
 // 화면이 조회에 쓰는 기간. custom 이 있으면 그 날짜들이고, 없으면 오늘로 끝나는 최근
 // days 일이다. days 는 어느 쪽이든 기간의 길이이므로 「N일」 문구와 정책 비교에 그대로

@@ -12,6 +12,8 @@ import { keepWithinScope } from "../api/keepPrevious";
 import { ecommerceSetupHint } from "./signalGuide";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
+import { periodLabel } from "../components/periodLabels";
 import { ErrorState, Loading, NoSite } from "../components/States";
 import RangeSelect from "../components/RangeSelect";
 import { narrowerRange } from "../components/queryError";
@@ -41,7 +43,7 @@ const labels: Record<string, string> = {
 
 export default function EcommercePage() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const query = useQuery({
     queryKey: ["ecommerce", site?.site_id, site?.timezone, environment, period.key],
     placeholderData: keepWithinScope(site?.site_id, environment),
@@ -96,7 +98,14 @@ export default function EcommercePage() {
         </Alert>
       )}
       <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
-        <Chip label="최근 30일" variant="outlined" />
+        <Chip
+          label={
+            period.custom
+              ? `${period.custom.from} ~ ${period.custom.to}`
+              : periodLabel(days)
+          }
+          variant="outlined"
+        />
       </Box>
       <Box
         sx={{

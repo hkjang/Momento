@@ -5,6 +5,12 @@
 
 export const PERIOD_PARAM = "days";
 
+// 최근 N일 선택지. 운영 화면은 「어제오늘 무슨 일이 있었나」를 가장 자주 묻는데
+// 가장 짧은 선택지가 7일이었고 기본이 30일이라, 첫 화면이 한 달 평균 속에 오늘을
+// 묻어 버렸다. 3·4일과 1~4주를 더하고, 짧은 기간을 묻는 화면의 기본은 3일이다.
+export const PERIOD_PRESETS = [3, 4, 7, 14, 21, 28, 30, 90] as const;
+export const DEFAULT_PERIOD_DAYS = 3;
+
 export function parsePeriod(
   raw: string | null | undefined,
   fallback: number,

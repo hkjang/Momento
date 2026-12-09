@@ -601,7 +601,7 @@ func (rep Reporter) Build(ctx context.Context, siteID uuid.UUID, environment str
 			return err
 		},
 		func(ctx context.Context) error {
-			value, err := rep.insightChannelSources(ctx, siteID, environment, from, to, previousFrom)
+			value, err := rep.insightChannelSources(ctx, siteID, environment, from, to, previousFrom, previousTo)
 			channelSources = value
 			return err
 		},
@@ -809,7 +809,7 @@ func (rep Reporter) insightLifecycle(ctx context.Context, siteID uuid.UUID, envi
 	return out, rows.Err()
 }
 
-func (rep Reporter) insightChannelSources(ctx context.Context, siteID uuid.UUID, environment string, from, to, previousFrom time.Time) ([]channelSource, error) {
+func (rep Reporter) insightChannelSources(ctx context.Context, siteID uuid.UUID, environment string, from, to, previousFrom, previousTo time.Time) ([]channelSource, error) {
 	// This was one scan spanning both periods, with every count written as a
 	// FILTER on the timestamp — so the comparison period, which contributes a
 	// single number, made the report read twice as many events as the period it
@@ -863,7 +863,7 @@ func (rep Reporter) insightChannelSources(ctx context.Context, siteID uuid.UUID,
 					WHERE site_id=$1 AND environment=$4 AND event_timestamp >= $2 AND event_timestamp < $3
 					GROUP BY 1,2,3,4,5
 				) per_person(source,medium,has_referrer,internal,entity_id)
-				GROUP BY 1,2,3,4`, siteID, previousFrom, from, environment)
+				GROUP BY 1,2,3,4`, siteID, previousFrom, previousTo, environment)
 			if err != nil {
 				return err
 			}

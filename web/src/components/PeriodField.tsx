@@ -14,6 +14,7 @@ import {
 import { dateRangeValues } from "../api/client";
 import { rangeProblem, type DateRange } from "./periodParam";
 import CopyLinkButton from "./CopyLinkButton";
+import { periodLabel } from "./periodLabels";
 
 const CUSTOM = "custom";
 
@@ -62,7 +63,7 @@ export default function PeriodField({
       >
         {options.map((option) => (
           <MenuItem key={option} value={option}>
-            {`최근 ${option}일`}
+            {periodLabel(option)}
           </MenuItem>
         ))}
         {setRange && (

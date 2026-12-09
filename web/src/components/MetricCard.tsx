@@ -1,3 +1,4 @@
+import { metricChange } from "./metricChange";
 import { Box, Card, Chip, Stack, Tooltip, Typography } from "@mui/material";
 import NorthEastRounded from "@mui/icons-material/NorthEastRounded";
 import SouthEastRounded from "@mui/icons-material/SouthEastRounded";
@@ -44,10 +45,10 @@ export default function MetricCard({
    */
   tone?: "good" | "bad" | "flat";
 }) {
-  const change =
-    previous && previous !== 0
-      ? ((value - previous) / Math.abs(previous)) * 100
-      : 0;
+  const delta =
+    previous === undefined ? null : metricChange(value, previous);
+  const fresh = delta?.kind === "new";
+  const change = delta?.kind === "ratio" ? delta.percent : fresh ? 1 : 0;
   const positive = tone ? tone === "good" : change > 0.05;
   const negative = tone ? tone === "bad" : change < -0.05;
   return (
@@ -108,7 +109,7 @@ export default function MetricCard({
                 <RemoveRounded />
               )
             }
-            label={`${Math.abs(change).toFixed(1)}%`}
+            label={fresh ? "새로 발생" : `${Math.abs(change).toFixed(1)}%`}
             sx={{
               height: 24,
               color: positive
@@ -121,7 +122,7 @@ export default function MetricCard({
             }}
           />
           <Typography variant="caption" color="text.secondary">
-            이전 기간 대비
+            {fresh ? "이전 기간 0" : "이전 기간 대비"}
           </Typography>
         </Stack>
       )}

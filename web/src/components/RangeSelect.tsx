@@ -1,6 +1,6 @@
 import { Stack, Typography } from "@mui/material";
 import PeriodField from "./PeriodField";
-import type { DateRange } from "./periodParam";
+import { PERIOD_PRESETS, type DateRange } from "./periodParam";
 import { allowedRanges } from "./queryError";
 
 /**
@@ -16,7 +16,7 @@ import { allowedRanges } from "./queryError";
 export default function RangeSelect({
   days,
   setDays,
-  options = [7, 30, 90],
+  options = [...PERIOD_PRESETS],
   timezone,
   note,
   maxExactDays,

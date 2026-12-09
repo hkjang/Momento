@@ -22,6 +22,8 @@ import { get, periodQuery } from "../api/client";
 import { keepWithinScope } from "../api/keepPrevious";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
+import { comparisonLabel, rangeLabel } from "../components/periodLabels";
 import AnalysisToolbar from "../components/AnalysisToolbar";
 import DataTable from "../components/DataTable";
 import MetricCard from "../components/MetricCard";
@@ -77,7 +79,7 @@ const kpiType: Record<string, "percent" | "duration" | undefined> = {
 
 export default function VisitorInsightsPage() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   // Only offer to narrow the range when there is a shorter one to move to.
   const narrower = narrowerRange(days);
   const [toast, setToast] = useState("");
@@ -192,9 +194,13 @@ export default function VisitorInsightsPage() {
             <Box>
               <Typography fontWeight={720}>{report.headline}</Typography>
               <Typography variant="caption" color="text.secondary">
-                {report.from.slice(0, 10)} ~ {report.to.slice(0, 10)} · 비교
-                기간 {report.previous_from.slice(0, 10)} ~{" "}
-                {report.previous_to.slice(0, 10)}
+                {rangeLabel(report.from, report.to, report.timezone)} ·{" "}
+                {comparisonLabel(
+                  report.previous_from,
+                  report.previous_to,
+                  report.comparison_partial,
+                  report.timezone,
+                )}
               </Typography>
             </Box>
           </Stack>

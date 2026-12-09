@@ -20,9 +20,11 @@ import { get, periodQuery } from "../api/client";
 import { keepWithinScope } from "../api/keepPrevious";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
 import MetricCard from "../components/MetricCard";
 import { ErrorState, Loading, NoSite } from "../components/States";
 import AnalysisToolbar from "../components/AnalysisToolbar";
+import { comparisonLabel, trendBucketLabel } from "../components/periodLabels";
 import {
   buildAttentionItems,
   type AttentionSeverity,
@@ -63,6 +65,12 @@ interface Overview {
   timezone: string;
   current: Metrics;
   previous: Metrics;
+  previous_from?: string;
+  previous_to?: string;
+  /** The period is still running, so the comparison stops at the same point. */
+  comparison_partial?: boolean;
+  /** "hour" for periods of a week or less, so three days are not three points. */
+  granularity?: "hour" | "day";
   trend: {
     date: string;
     users: number;
@@ -74,13 +82,13 @@ interface Overview {
 }
 export default function OverviewPage() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: ["overview", site?.site_id, site?.timezone, environment, period.key],
     placeholderData: keepWithinScope(site?.site_id, environment),
     queryFn: ({ signal }) =>
       get<Overview>(
-        `/api/v1/sites/${site!.site_id}/overview?${periodQuery(period, site!.timezone)}`,
+        `/api/v1/sites/${site!.site_id}/overview?${periodQuery(period, site!.timezone)}&granularity=auto`,
         { signal },
       ),
     enabled: !!site,
@@ -127,6 +135,16 @@ export default function OverviewPage() {
       refreshing={q.isFetching}
       refresh={() => void q.refetch()}
       comparePrevious
+      comparison={
+        q.data?.previous_from && q.data.previous_to
+          ? comparisonLabel(
+              q.data.previous_from,
+              q.data.previous_to,
+              q.data.comparison_partial,
+              site.timezone,
+            )
+          : undefined
+      }
     />
   );
   if (q.isLoading)
@@ -144,6 +162,7 @@ export default function OverviewPage() {
       </Stack>
     );
   const d = q.data!;
+  const hourly = d.granularity === "hour";
   const cards = [
     { k: "users", l: "사용자", icon: <PeopleAltOutlined /> },
     { k: "sessions", l: "세션", icon: <LayersOutlined /> },
@@ -252,9 +271,13 @@ export default function OverviewPage() {
         <Card sx={{ p: 2.5 }}>
           <Stack direction="row" justifyContent="space-between">
             <Box>
-              <Typography fontWeight={700}>사용 추이</Typography>
+              <Typography fontWeight={700}>
+                {hourly ? "시간대별 사용 추이" : "사용 추이"}
+              </Typography>
               <Typography variant="caption" color="text.secondary">
-                사용자·세션·페이지뷰
+                {hourly
+                  ? "한 시간 단위 사용자·세션·페이지뷰 · 활동이 없던 시간은 0"
+                  : "하루 단위 사용자·세션·페이지뷰 · 활동이 없던 날은 0"}
               </Typography>
             </Box>
           </Stack>
@@ -273,8 +296,19 @@ export default function OverviewPage() {
               xAxis: {
                 type: "category",
                 boundaryGap: false,
-                data: d.trend.map((x) => x.date.slice(5)),
+                data: d.trend.map((x) => trendBucketLabel(x.date)),
                 axisLine: { lineStyle: { color: "#DDE2EA" } },
+                // By the hour, label only midnight and noon: 72 labels for
+                // three days would overlap, and these two keep each day's
+                // boundary readable.
+                ...(hourly
+                  ? {
+                      axisLabel: {
+                        interval: (_: number, value: string) =>
+                          value.endsWith(" 00시") || value.endsWith(" 12시"),
+                      },
+                    }
+                  : {}),
               },
               yAxis: {
                 type: "value",
@@ -284,7 +318,7 @@ export default function OverviewPage() {
                 {
                   name: "사용자",
                   type: "line",
-                  smooth: true,
+                  smooth: !hourly,
                   symbol: "none",
                   lineStyle: { width: 3, color: "#5B5CE2" },
                   areaStyle: {
@@ -305,7 +339,7 @@ export default function OverviewPage() {
                 {
                   name: "세션",
                   type: "line",
-                  smooth: true,
+                  smooth: !hourly,
                   symbol: "none",
                   lineStyle: { width: 2, color: "#14B8A6" },
                   data: d.trend.map((x) => x.sessions),
@@ -313,7 +347,7 @@ export default function OverviewPage() {
                 {
                   name: "페이지뷰",
                   type: "line",
-                  smooth: true,
+                  smooth: !hourly,
                   symbol: "none",
                   lineStyle: { width: 2, color: "#F59E0B" },
                   data: d.trend.map((x) => x.page_views),

@@ -6,6 +6,7 @@ import { get, periodQuery, periodRange, post } from "../api/client";
 import { keepWithinScope } from "../api/keepPrevious";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
 import DataTable, { type Column } from "../components/DataTable";
 import TimeText from "../components/TimeText";
 import { ErrorState, Loading, NoSite } from "../components/States";
@@ -132,7 +133,7 @@ const columns: Record<Exclude<Kind, "acquisition">, Column[]> = {
 };
 export default function ReportPage({ kind }: { kind: Kind }) {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: [
       "report",

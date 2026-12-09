@@ -1,3 +1,4 @@
+import { comparisonLabel, rangeLabel } from "../components/periodLabels.ts";
 export type InsightFormat = "number" | "percent" | "decimal" | "duration";
 export type FindingSeverity = "critical" | "warning" | "info" | "positive";
 
@@ -208,6 +209,8 @@ export interface VisitorInsightReport {
   to: string;
   previous_from: string;
   previous_to: string;
+  /** The period is still running and the comparison stops at the same point. */
+  comparison_partial?: boolean;
   days: number;
   headline: string;
   kpis: InsightKPI[];
@@ -275,10 +278,6 @@ function table(header: string[], rows: string[][]) {
   ].join("\n");
 }
 
-function localDate(value: string) {
-  return value.slice(0, 10);
-}
-
 /**
  * buildInsightMarkdown renders the whole report as a digest that can be pasted
  * into a ticket, a wiki page or a chat message without any rework. Findings come
@@ -295,7 +294,7 @@ export function buildInsightMarkdown(
   );
   sections.push(report.headline);
   sections.push(
-    `분석 기간 ${localDate(report.from)} ~ ${localDate(report.to)} (비교 기간 ${localDate(report.previous_from)} ~ ${localDate(report.previous_to)}${report.timezone ? `, ${report.timezone} 기준` : ""})`,
+    `분석 기간 ${rangeLabel(report.from, report.to, report.timezone)} (${comparisonLabel(report.previous_from, report.previous_to, report.comparison_partial, report.timezone)}${report.timezone ? `, ${report.timezone} 기준` : ""})`,
   );
 
   if (anomalies?.detected.length) {

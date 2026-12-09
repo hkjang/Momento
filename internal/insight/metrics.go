@@ -101,6 +101,33 @@ func PreviousRange(from, to time.Time, location *time.Location) (time.Time, time
 	return from.Add(-duration), from
 }
 
+// ComparableRange is the comparison period for a period that may still be
+// running. PreviousRange returns the whole previous period, and while today is
+// part of the current one that compares a period that has only partly happened
+// with one that has fully happened: on the three-day default, with today a
+// third of the window, every figure reads as a fall every morning. When now
+// falls inside the current period the previous one is cut at the same point —
+// the same local wall-clock time, whole days back, for a period of whole days —
+// so a period three days and ten hours in is compared with the three days and
+// ten hours before it. partial says the cut was made.
+func ComparableRange(from, to, now time.Time, location *time.Location) (time.Time, time.Time, bool) {
+	previousFrom, previousTo := PreviousRange(from, to, location)
+	if !now.After(from) || !now.Before(to) {
+		return previousFrom, previousTo, false
+	}
+	end := previousFrom.Add(now.Sub(from))
+	localFrom, localPrevious := from.In(location), previousFrom.In(location)
+	if localFrom.Hour() == 0 && localFrom.Minute() == 0 && localFrom.Second() == 0 && localFrom.Nanosecond() == 0 {
+		days := int(time.Date(localFrom.Year(), localFrom.Month(), localFrom.Day(), 0, 0, 0, 0, time.UTC).
+			Sub(time.Date(localPrevious.Year(), localPrevious.Month(), localPrevious.Day(), 0, 0, 0, 0, time.UTC)) / (24 * time.Hour))
+		end = now.In(location).AddDate(0, 0, -days).UTC()
+	}
+	if !end.After(previousFrom) || end.After(previousTo) {
+		return previousFrom, previousTo, false
+	}
+	return previousFrom, end, true
+}
+
 // PlatformMetrics is what the insight ranking compares between two periods.
 type PlatformMetrics struct {
 	Users, Events, Conversions, Errors int64

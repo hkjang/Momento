@@ -67,6 +67,16 @@ paths:
     parameters: [{$ref: '#/components/parameters/SiteId'}]
     get:
       summary: Dashboard metrics and daily trend
+      # The trend has one entry per day (or hour) of the period, zero where
+      # nothing happened. previous_from/previous_to are the comparison period;
+      # comparison_partial is true when the period is still running and the
+      # comparison stops at the same point of the previous one.
+      parameters:
+        - name: granularity
+          in: query
+          required: false
+          description: day (default), or hour/auto for an hourly trend when the period is seven days or shorter. The answer's granularity field says which was used.
+          schema: {type: string, enum: [day, hour, auto]}
       responses: {'200': {description: Overview}}
   /api/v1/sites/{siteId}/realtime:
     parameters: [{$ref: '#/components/parameters/SiteId'}]

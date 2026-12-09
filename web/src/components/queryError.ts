@@ -1,3 +1,4 @@
+import { PERIOD_PRESETS } from "./periodParam.ts";
 /**
  * queryError turns a failed request into something the reader can act on.
  *
@@ -228,12 +229,18 @@ export function slowQueryNotice(elapsedMs: number): string | null {
  */
 export function narrowerRange(
   days: number,
-  options: number[] = [7, 30, 90],
+  options: readonly number[] = PERIOD_PRESETS,
 ): number | null {
   const shorter = options
     .filter((option) => option < days)
     .sort((a, b) => b - a);
-  return shorter.length ? shorter[0] : null;
+  if (!shorter.length) return null;
+  // A query that ran out of time at 30 days will not finish at 28. With the
+  // weekly presets between them the next shorter option is barely shorter, so
+  // the advice jumps to the longest option at most half as long when there is
+  // one.
+  const halved = shorter.find((option) => option <= days / 2);
+  return halved ?? shorter[0];
 }
 
 /**

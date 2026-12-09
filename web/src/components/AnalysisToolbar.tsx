@@ -8,7 +8,7 @@ import {
 } from "@mui/material";
 import RefreshRounded from "@mui/icons-material/RefreshRounded";
 import PeriodField from "./PeriodField";
-import type { DateRange } from "./periodParam";
+import { PERIOD_PRESETS, type DateRange } from "./periodParam";
 import { allowedRanges } from "./queryError";
 import { useDelayedBusy } from "./useDelayedBusy";
 
@@ -21,6 +21,7 @@ export default function AnalysisToolbar({
   refreshing,
   refresh,
   comparePrevious = false,
+  comparison,
   maxExactDays,
   range,
   setRange,
@@ -37,6 +38,12 @@ export default function AnalysisToolbar({
   refresh(): void;
   comparePrevious?: boolean;
   /**
+   * The comparison period as the server computed it, once it is known. "이전
+   * 동일 기간" alone did not say which days, nor that a period still running is
+   * compared only up to the same point of the one before.
+   */
+  comparison?: string;
+  /**
    * The site's policy limit. This control offered 7, 30 and 90 days whatever the
    * site allowed, and the server's own comment said the console "builds its
    * period options from this, so it never offers a range the site's policy will
@@ -49,7 +56,7 @@ export default function AnalysisToolbar({
   // The screen keeps the previous numbers while the next ones load, so without
   // this the only sign anything was happening was a disabled button.
   const busy = useDelayedBusy(refreshing);
-  const available = allowedRanges([7, 30, 90], maxExactDays);
+  const available = allowedRanges([...PERIOD_PRESETS], maxExactDays);
   return (
     <Card variant="outlined" sx={{ px: 2, py: 1.4, position: "relative" }}>
       {busy && (
@@ -80,7 +87,9 @@ export default function AnalysisToolbar({
         />
         <Typography variant="caption" color="text.secondary">
           {timezone} 기준
-          {comparePrevious ? " · 이전 동일 기간과 비교" : " · Raw Event 기준"}
+          {comparePrevious
+            ? ` · ${comparison ?? "이전 동일 기간과 비교"}`
+            : " · Raw Event 기준"}
         </Typography>
         <Stack
           direction="row"

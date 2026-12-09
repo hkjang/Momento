@@ -18,6 +18,7 @@ import { get, periodQuery, post, rangeQuery } from "../api/client";
 import { keepWithinScope } from "../api/keepPrevious";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
 import DataTable from "../components/DataTable";
 import MetricCard from "../components/MetricCard";
 import { ErrorState, Loading, NoSite } from "../components/States";
@@ -61,7 +62,7 @@ export default function EnterpriseAnalyticsPage({
 
 function WorkspaceRollup() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: ["workspace-rollup", site?.site_id, environment, period.key],
     placeholderData: keepWithinScope(site?.site_id, environment),
@@ -466,7 +467,7 @@ const percentCell = (value: unknown) => `${Number(value).toFixed(1)}%`;
 
 function SearchAnalytics() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: ["search-analytics", site?.site_id, environment, period.key],
     placeholderData: keepWithinScope(site?.site_id, environment),
@@ -568,7 +569,7 @@ function SearchAnalytics() {
 
 function Frustration() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: ["frustration", site?.site_id, environment, period.key],
     placeholderData: keepWithinScope(site?.site_id, environment),

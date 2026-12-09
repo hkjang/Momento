@@ -19,6 +19,7 @@ import { keepWithinScope } from "../api/keepPrevious";
 import { aiSetupHint } from "./signalGuide";
 import { useSite } from "../contexts/SiteContext";
 import { usePeriodParam } from "../components/usePeriodParam";
+import { DEFAULT_PERIOD_DAYS } from "../components/periodParam";
 import DataTable from "../components/DataTable";
 import MetricCard from "../components/MetricCard";
 import { ErrorState, Loading, NoSite } from "../components/States";
@@ -545,7 +546,7 @@ function Experience() {
         { signal },
       ),
   });
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const q = useQuery({
     queryKey: [
       "experience",
@@ -919,7 +920,7 @@ function Insights() {
 
 function AIAnalytics() {
   const { site, environment } = useSite();
-  const [days, setDays, period, setRange] = usePeriodParam(30);
+  const [days, setDays, period, setRange] = usePeriodParam(DEFAULT_PERIOD_DAYS);
   const [group, setGroup] = useState("model");
   const q = useQuery({
     queryKey: ["ai-analytics", site?.site_id, environment, period.key, group],
