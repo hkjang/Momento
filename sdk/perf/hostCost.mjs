@@ -42,8 +42,10 @@ const check = (name, value, limit) => {
 };
 check("gzip bytes", gzipSync(tracker, { level: 9 }).length, BUDGET.gzipBytes);
 
+// Each run posts to an address of its own. A page sends what it has left as it is
+// closed, and that delivery can arrive after the next run has begun.
+const runs = {};
 let mode = "ok";
-let seen;
 const listen = (server) =>
   new Promise((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve(server.address().port)),
@@ -57,19 +59,23 @@ const collectorPort = await listen(
     }
     response.setHeader("access-control-allow-origin", "*");
     response.setHeader("access-control-allow-headers", "content-type");
-    const run = seen;
+    const target = request.url.split("/")[1];
+    const run = runs[target];
     if (request.method === "OPTIONS") {
       run.preflights += 1;
       return response.end();
     }
     run.requests += 1;
+    run.log.push(
+      `${((Date.now() - run.started) / 1000).toFixed(1)}s ${request.headers["sec-fetch-mode"]} ${request.headers["content-length"]}B`,
+    );
     run.open += 1;
     run.maxOpen = Math.max(run.maxOpen, run.open);
     response.on("close", () => (run.open -= 1));
     request.resume();
-    if (mode === "hang") return;
+    if (target === "hang") return;
     request.on("end", () => {
-      response.statusCode = mode === "down" ? 503 : 202;
+      response.statusCode = target === "down" ? 503 : 202;
       response.end("{}");
     });
   }),
@@ -84,13 +90,20 @@ const write=Storage.prototype.setItem;window.writes=0;
 Storage.prototype.setItem=function(...a){writes++;return write.apply(this,a)};
 addEventListener("scroll",()=>{document.getElementById("t").style.height=(scrollY%7)+"px"},{capture:true});
 document.getElementById("b").addEventListener("click",()=>{for(let i=0;i<300;i++)document.querySelectorAll(".r")[i].dataset.k=Math.random()});
-</script><script async src="http://127.0.0.1:${collectorPort}/tracker.js" data-site-id=S></script>`);
+</script><script async src="http://127.0.0.1:${collectorPort}/tracker.js" data-site-id=S data-endpoint="http://127.0.0.1:${collectorPort}/${mode}"></script>`);
   }),
 );
 
 const browser = await chromium.launch({ executablePath });
 for (mode of ["ok", "hang", "down"]) {
-  seen = { requests: 0, preflights: 0, open: 0, maxOpen: 0 };
+  const sent = (runs[mode] = {
+    requests: 0,
+    preflights: 0,
+    open: 0,
+    maxOpen: 0,
+    log: [],
+    started: Date.now(),
+  });
   const context = await browser.newContext({
     viewport: { width: 1200, height: 800 },
   });
@@ -126,7 +139,6 @@ for (mode of ["ok", "hang", "down"]) {
         break;
       }
   });
-  const sent = seen;
   check(`${mode}: main thread ms`, Math.round(micros / 1000), BUDGET.trackerMs);
   check(
     `${mode}: storage writes`,
@@ -136,6 +148,7 @@ for (mode of ["ok", "hang", "down"]) {
   check(`${mode}: requests`, sent.requests, BUDGET.requests[mode]);
   check(`${mode}: requests open at once`, sent.maxOpen, BUDGET.openRequests);
   check(`${mode}: preflights`, sent.preflights, BUDGET.preflights);
+  console.log(`      sent: ${sent.log.join(", ")}`);
   if (!sent.requests) failures.push(`${mode}: nothing was sent`);
   await context.close();
 }
