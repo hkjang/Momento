@@ -21,6 +21,7 @@ const BUDGET = {
   storageWrites: 15,
   preflights: 0,
   openRequests: 1,
+  releasedAfterMs: 13_000,
   // The whole run is about twelve seconds of somebody clicking and scrolling.
   requests: { ok: 14, hang: 3, down: 4 },
 };
@@ -71,7 +72,11 @@ const collectorPort = await listen(
     );
     run.open += 1;
     run.maxOpen = Math.max(run.maxOpen, run.open);
-    response.on("close", () => (run.open -= 1));
+    run.firstAt ||= Date.now();
+    response.on("close", () => {
+      run.open -= 1;
+      run.firstClosedAt ||= Date.now();
+    });
     request.resume();
     if (target === "hang") return;
     request.on("end", () => {
@@ -148,6 +153,17 @@ for (mode of ["ok", "hang", "down"]) {
   check(`${mode}: requests`, sent.requests, BUDGET.requests[mode]);
   check(`${mode}: requests open at once`, sent.maxOpen, BUDGET.openRequests);
   check(`${mode}: preflights`, sent.preflights, BUDGET.preflights);
+  if (mode === "hang") {
+    // Giving up on a request has to give its connection back. Aborting one that
+    // is keepalive does not, and only the server can see the difference.
+    const left = sent.firstAt + BUDGET.releasedAfterMs + 500 - Date.now();
+    if (left > 0) await page.waitForTimeout(left);
+    check(
+      "hang: ms until the connection is released",
+      (sent.firstClosedAt || Infinity) - sent.firstAt,
+      BUDGET.releasedAfterMs,
+    );
+  }
   console.log(`      sent: ${sent.log.join(", ")}`);
   if (!sent.requests) failures.push(`${mode}: nothing was sent`);
   await context.close();

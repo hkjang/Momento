@@ -124,6 +124,8 @@ test("응답하지 않는 Collector에는 연결을 하나만 쓴다", async () 
   await wait(50);
   assert.equal(requests.length, 1);
   assert.ok(requests[0].init.signal, "a request that hangs can be given up on");
+  // Aborting a keepalive request does not release its connection in Chrome.
+  assert.ok(!requests[0].init.keepalive);
   tracker.consent.deny();
 });
 
@@ -380,5 +382,33 @@ test("오래 비운 탭을 닫는 것은 새 방문이 아니다", async () => {
     tracker.queue.map((e) => [e.name, e.session_id, e.timestamp]),
     [["web_vital", session, last]],
   );
+  tracker.consent.deny();
+});
+
+test("전송 중에 페이지를 떠나도 그 묶음을 잃지 않는다", async () => {
+  const { storage } = harness(() => new Promise(() => {}));
+  let clock = 1000;
+  setGlobal("performance", { now: () => clock, getEntriesByType: () => [] });
+  const tracker = start();
+  tracker.track("checkout");
+  void tracker.flush();
+  tracker.track("later");
+  const names = (list) => list.map((event) => event.name);
+  void tracker.flush(true);
+  assert.deepEqual(names(JSON.parse(await beacons[0].text()).events), [
+    "session_start",
+    "checkout",
+    "later",
+  ]);
+
+  // Open for longer than a healthy collector takes: another beacon would hold
+  // another connection, so it is kept for the next page instead.
+  clock += 5000;
+  tracker.track("last");
+  void tracker.flush(true);
+  assert.equal(beacons.length, 1);
+  const saved = JSON.parse(storage.getItem("momento_offline_queue:SITE_COST:prd"));
+  assert.deepEqual(names(saved), ["session_start", "checkout", "last"]);
+  assert.deepEqual(names(tracker.queue), ["last"]);
   tracker.consent.deny();
 });

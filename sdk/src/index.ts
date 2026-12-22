@@ -164,8 +164,8 @@ const RETRY_BASE_MS = 5000;
 const RETRY_MAX_MS = 300_000;
 /** Rate limited, or refused for a reason only an administrator can fix. */
 const RETRY_REFUSED_MS = 60_000;
-/** Browsers refuse a keepalive body beyond 64KB, for all of them together. */
-const KEEPALIVE_BYTES = 60_000;
+/** A request open this long when the page is hidden is taken to be failing. */
+const SLOW_REQUEST_MS = 3000;
 const SCROLL_CHECK_MS = 250;
 /** How long after the last sign of somebody a page still counts as being used. */
 const IDLE_AFTER_MS = 60_000;
@@ -427,6 +427,9 @@ export class MomentoTracker {
   private referrerURL = memo(sanitizedURL);
   private device?: ReturnType<typeof parseUA>;
   private sending = false;
+  /** What the open request carries and nobody has confirmed yet. */
+  private inFlight = new Set<QueuedEvent>();
+  private sendingSince = 0;
   private awaitingIdle = false;
   private failures = 0;
   private retryAt = 0;
@@ -682,6 +685,8 @@ export class MomentoTracker {
     this.sending = true;
     const events = this.queue.splice(0, this.options.batchSize || 10);
     const undelivered = new Set(events);
+    this.inFlight = undelivered;
+    this.sendingSince = elapsed();
     try {
       this.persistSession();
       // One payload per session, because the collector reads the session from the
@@ -720,6 +725,7 @@ export class MomentoTracker {
       this.log("delivery failed; queued offline", error);
     } finally {
       this.sending = false;
+      this.inFlight = new Set();
       this.lastSentAt = elapsed();
       if (this.queue.length) this.scheduleFlush();
     }
@@ -758,11 +764,16 @@ export class MomentoTracker {
    * flushOnExit hands everything to the browser as the page is hidden. It used
    * to send one batch and leave the rest to a timer that a closing page never
    * runs.
+   *
+   * A request that is still open goes with it: the browser drops that request if
+   * the page is really leaving, and the collector ignores an event it already has
+   * if it is not.
    */
   private flushOnExit() {
     this.persistSession(true);
-    if (!this.queue.length) return;
-    const events = this.queue.splice(0);
+    const open = [...this.inFlight];
+    const events = [...open, ...this.queue.splice(0)];
+    if (!events.length) return;
     const undelivered = new Set(events);
     try {
       // sendBeacon reports whether the browser accepted the payload, never
@@ -777,7 +788,10 @@ export class MomentoTracker {
       // nothing the page can observe would tell it so.
       if (navigator.onLine === false)
         throw new Error("offline when the page was hidden");
-      if (this.failures && this.isPersistent() && storageAvailable())
+      const failing =
+        this.failures > 0 ||
+        (this.sending && elapsed() - this.sendingSince > SLOW_REQUEST_MS);
+      if (failing && this.isPersistent() && storageAvailable())
         throw new Error("the collector was failing when the page was hidden");
       const size = this.options?.batchSize || 10;
       for (const group of this.groupBySession(events))
@@ -801,8 +815,12 @@ export class MomentoTracker {
         }
       if (this.savedOffline) this.forgetOffline();
     } catch (error) {
-      this.queue.unshift(...events.filter((e) => undelivered.has(e)));
-      this.saveOffline();
+      // The open request still answers for its own events while the page lives,
+      // so they are only added to what is saved.
+      this.queue.unshift(
+        ...events.filter((e) => undelivered.has(e) && !this.inFlight.has(e)),
+      );
+      this.saveOffline(open);
       this.scheduleFlush();
       this.log("exit delivery failed; queued offline", error);
     }
@@ -862,7 +880,9 @@ export class MomentoTracker {
         // as JSON either way, as it always has for beacons.
         headers: { "Content-Type": "text/plain;charset=UTF-8" },
         body,
-        keepalive: new Blob([body]).size < KEEPALIVE_BYTES,
+        // Not keepalive. Chrome goes on holding the connection of a keepalive
+        // request after it has been aborted, so the time limit freed nothing and
+        // every retry against a hanging collector took another connection.
         // Behind everything the application itself is loading.
         priority: "low",
         signal: controller?.signal,
@@ -1118,7 +1138,7 @@ export class MomentoTracker {
       });
     }, at - now);
   }
-  private saveOffline() {
+  private saveOffline(open: QueuedEvent[] = []) {
     if (!storageAvailable() || !this.isPersistent()) return;
     const excess = this.queue.length - OFFLINE_LIMIT;
     if (excess > 0) {
@@ -1128,7 +1148,7 @@ export class MomentoTracker {
     try {
       this.savedOffline = store(
         this.storageKey(OFFLINE_KEY),
-        JSON.stringify(this.queue),
+        JSON.stringify([...open, ...this.queue]),
       );
     } catch {
       this.savedOffline = false;
