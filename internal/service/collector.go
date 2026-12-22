@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hkjang/Momento/internal/auth"
+	"github.com/hkjang/Momento/internal/database"
 	"github.com/hkjang/Momento/internal/model"
 	privacypolicy "github.com/hkjang/Momento/internal/privacy"
 	"github.com/jackc/pgx/v5"
@@ -66,6 +67,7 @@ type SiteForCollect struct {
 	MaxEvents      int
 	PrivacyRaw     []byte
 	Timezone       string
+	Control        CollectionControl
 }
 
 type CollectorService struct {
@@ -94,51 +96,64 @@ func unavailable(err error) error {
 	return fmt.Errorf("%w: %w", ErrCollectorUnavailable, err)
 }
 
+// Accept stores a delivery and returns the inbox row it became, or zero when the
+// site's collection control left nothing to store.
 func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, origin, clientIP, userAgent string) (int64, error) {
+	receipt, err := s.Receive(ctx, req, origin, clientIP, userAgent)
+	return receipt.ID, err
+}
+
+// Receive checks a delivery, applies the site's collection control and queues
+// what is left.
+func (s CollectorService) Receive(ctx context.Context, req model.CollectRequest, origin, clientIP, userAgent string) (Receipt, error) {
 	if req.Environment == "" {
 		req.Environment = "prd"
 	}
 	if req.SiteID == "" || req.VisitorID == "" || req.SessionID == "" || len(req.Events) == 0 {
-		return 0, errors.New("site_id, visitor_id, session_id and events are required")
+		return Receipt{}, errors.New("site_id, visitor_id, session_id and events are required")
 	}
 	if len(req.VisitorID) > 128 || len(req.SessionID) > 128 || len(req.UserID) > 128 {
-		return 0, errors.New("identifier is too long")
+		return Receipt{}, errors.New("identifier is too long")
 	}
 	if len(req.SessionProperties) > 100 || len(req.UserProperties) > 100 {
-		return 0, errors.New("user_properties and session_properties accept at most 100 properties")
+		return Receipt{}, errors.New("user_properties and session_properties accept at most 100 properties")
 	}
 	if !environmentPattern.MatchString(req.Environment) {
-		return 0, errors.New("invalid environment")
+		return Receipt{}, errors.New("invalid environment")
 	}
 	for _, event := range req.Events {
 		if !eventNamePattern.MatchString(event.Name) {
-			return 0, fmt.Errorf("invalid event name %q", event.Name)
+			return Receipt{}, fmt.Errorf("invalid event name %q", event.Name)
 		}
 		if len(event.Properties) > 100 {
-			return 0, fmt.Errorf("event %q has too many properties", event.Name)
+			return Receipt{}, fmt.Errorf("event %q has too many properties", event.Name)
 		}
 	}
 	site, err := s.site(ctx, req.SiteID)
 	if err != nil {
-		return 0, err
+		return Receipt{}, err
 	}
 	providedHash := auth.HashToken(req.TrackingKey)
 	if origin == "" {
 		if req.TrackingKey == "" || providedHash != site.ServerKeyHash {
-			return 0, errors.New("server API key is required for server-side events")
+			return Receipt{}, errors.New("server API key is required for server-side events")
 		}
 	} else if req.TrackingKey != "" && providedHash != site.TrackingHash && providedHash != site.ServerKeyHash {
-		return 0, errors.New("invalid tracking key")
+		return Receipt{}, errors.New("invalid tracking key")
 	}
 	if origin != "" && !originAllowed(origin, site.AllowedDomains) {
-		return 0, errors.New("origin is not allowed")
+		return Receipt{}, errors.New("origin is not allowed")
 	}
 	if len(req.Events) > site.MaxEvents {
-		return 0, fmt.Errorf("at most %d events are accepted per request", site.MaxEvents)
+		return Receipt{}, fmt.Errorf("at most %d events are accepted per request", site.MaxEvents)
+	}
+	control, nothingLeft := site.Control.apply(&req, origin != "")
+	if nothingLeft != nil {
+		return *nothingLeft, nil
 	}
 	rules, err := s.contracts(ctx, site.ID, req.Environment)
 	if err != nil {
-		return 0, err
+		return Receipt{}, err
 	}
 	environmentMode, definitions := rules.mode, rules.events
 	for i := range req.Events {
@@ -171,7 +186,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 			}
 			if mode == "reject" {
 				s.recordQualityRejection(ctx, site, req.Environment, req.Events[i], warnings)
-				return 0, fmt.Errorf("schema validation failed for %s: %s", req.Events[i].Name, strings.Join(warnings, "; "))
+				return Receipt{}, fmt.Errorf("schema validation failed for %s: %s", req.Events[i].Name, strings.Join(warnings, "; "))
 			}
 			if mode == "warn" {
 				if req.Events[i].Properties == nil {
@@ -186,7 +201,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	// detection, and the console would go on showing the policy that was set.
 	privacy, err := privacypolicy.Parse(site.PrivacyRaw)
 	if err != nil {
-		return 0, unavailable(fmt.Errorf("privacy policy could not be read: %w", err))
+		return Receipt{}, unavailable(fmt.Errorf("privacy policy could not be read: %w", err))
 	}
 	privacyBlocked := countPrivacyBlocked(req, privacy.BlockedProperties)
 	identifiedBefore := strings.TrimSpace(req.UserID) != ""
@@ -197,17 +212,17 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	userIDRefused := identifiedBefore && strings.TrimSpace(req.UserID) == ""
 	if piiDetected > 0 && privacy.PIIDetectionMode == "reject" {
 		s.recordPIIRejection(ctx, site, req.Environment, req.Events, piiKinds)
-		return 0, errors.New("PII detected by privacy policy")
+		return Receipt{}, errors.New("PII detected by privacy policy")
 	}
 	applyPrivacyBeforeQueue(&req, &clientIP, &userAgent, privacy)
 	payload := model.InboxPayload{Request: req, ClientIP: clientIP, Origin: origin, UserAgent: userAgent, ReceivedUnix: time.Now().UnixMilli(), PrivacyBlocked: privacyBlocked, PIIDetected: piiDetected, UserIDRefused: userIDRefused}
 	body, err := payload.JSON()
 	if err != nil {
-		return 0, unavailable(err)
+		return Receipt{}, unavailable(err)
 	}
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
-		return 0, unavailable(err)
+		return Receipt{}, unavailable(err)
 	}
 	defer tx.Rollback(ctx)
 	receivedDate := time.Now()
@@ -241,17 +256,17 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		count := counts[name]
 		if _, err := tx.Exec(ctx, `INSERT INTO data_quality_daily(site_id,event_date,environment,event_name,received,warnings)
 			VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET received=data_quality_daily.received+excluded.received,warnings=data_quality_daily.warnings+excluded.warnings,updated_at=now()`, site.ID, receivedDate.Format("2006-01-02"), req.Environment, name, count.received, count.warnings); err != nil {
-			return 0, unavailable(err)
+			return Receipt{}, unavailable(err)
 		}
 	}
 	var inboxID int64
 	if err = tx.QueryRow(ctx, `INSERT INTO event_inbox(site_id,payload) VALUES($1,$2) RETURNING id`, site.ID, body).Scan(&inboxID); err != nil {
-		return 0, unavailable(err)
+		return Receipt{}, unavailable(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, unavailable(err)
+		return Receipt{}, unavailable(err)
 	}
-	return inboxID, nil
+	return Receipt{ID: inboxID, Accepted: len(req.Events), Control: control}, nil
 }
 
 func strictestValidationMode(a, b string) string {
@@ -323,6 +338,12 @@ type Worker struct {
 }
 
 func (w Worker) Run(ctx context.Context) {
+	// The hourly pass does this too. A service that has been off, or a conversion
+	// that was killed with it, should not have to wait an hour for it. Nothing is
+	// dropped here: no site keeps its events for longer than this.
+	if _, err := database.MaintainEventPartitions(ctx, w.DB, 1200); err != nil && ctx.Err() == nil {
+		slog.Error("event partitions could not be prepared", "error", err)
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	cleanup := time.NewTicker(time.Hour)
 	defer ticker.Stop()
@@ -370,6 +391,9 @@ func (w Worker) processBatchCount(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	if err := database.LockIngest(ctx, tx); err != nil {
+		return 0, err
+	}
 	rows, err := tx.Query(ctx, `SELECT id,site_id,payload,attempts FROM event_inbox WHERE processed_at IS NULL AND available_at<=now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, inboxBatchSize)
 	if err != nil {
 		return 0, err
@@ -553,9 +577,13 @@ func (w Worker) processOne(ctx context.Context, tx pgx.Tx, siteID uuid.UUID, bod
 		propsJSON, _ := json.Marshal(props)
 		userJSON, _ := json.Marshal(userProps)
 		sessionJSON, _ := json.Marshal(sessionProps)
+		// A delivery can arrive twice. The conflict clause answers for the table
+		// or the month the event is in, and the condition for the others: when
+		// raw_events is partitioned no index covers all of them.
 		result, err := tx.Exec(ctx, `INSERT INTO raw_events(event_id,site_id,event_name,event_timestamp,visitor_id,session_id,user_id,page_url,page_title,referrer,source,medium,campaign,device_type,browser,os,language,screen,user_agent,client_ip,network_name,properties,user_properties,session_properties,is_conversion,is_internal,traffic_class,environment,contract_version)
-			VALUES($1,$2,$3,$4,$5,$6,nullif($7,''),nullif($8,''),nullif($9,''),nullif($10,''),nullif($11,''),nullif($12,''),nullif($13,''),nullif($14,''),nullif($15,''),nullif($16,''),nullif($17,''),nullif($18,''),nullif($19,''),$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
-			ON CONFLICT(site_id,event_id) DO NOTHING`, eventID, siteID, event.Name, eventTime, p.Request.VisitorID, p.Request.SessionID, userID, pageURL, ctxValue.Page.Title, ctxValue.Page.Referrer, ctxValue.Traffic.Source, ctxValue.Traffic.Medium, ctxValue.Traffic.Campaign, ctxValue.Device.Type, ctxValue.Device.Browser, ctxValue.Device.OS, ctxValue.Device.Language, ctxValue.Device.Screen, userAgent, nullableIP(ip), networkName, propsJSON, userJSON, sessionJSON, conversion, internal, trafficClass, p.Request.Environment, event.ContractVersion)
+			SELECT $1,$2,$3,$4,$5,$6,nullif($7,''),nullif($8,''),nullif($9,''),nullif($10,''),nullif($11,''),nullif($12,''),nullif($13,''),nullif($14,''),nullif($15,''),nullif($16,''),nullif($17,''),nullif($18,''),nullif($19,''),$20,$21,$22,$23,$24,$25,$26,$27,$28,$29
+			WHERE NOT EXISTS(SELECT 1 FROM raw_events WHERE site_id=$2 AND event_id=$1)
+			ON CONFLICT DO NOTHING`, eventID, siteID, event.Name, eventTime, p.Request.VisitorID, p.Request.SessionID, userID, pageURL, ctxValue.Page.Title, ctxValue.Page.Referrer, ctxValue.Traffic.Source, ctxValue.Traffic.Medium, ctxValue.Traffic.Campaign, ctxValue.Device.Type, ctxValue.Device.Browser, ctxValue.Device.OS, ctxValue.Device.Language, ctxValue.Device.Screen, userAgent, nullableIP(ip), networkName, propsJSON, userJSON, sessionJSON, conversion, internal, trafficClass, p.Request.Environment, event.ContractVersion)
 		if err != nil {
 			return err
 		}
@@ -1401,7 +1429,8 @@ const retentionBatchSize = 20_000
 
 // deleteExpired removes rows matching the predicate in batches until none are
 // left, returning how many it removed. The ctid form keeps this identical for
-// every table regardless of its key.
+// every table regardless of its key. The table must hold its rows itself: through
+// a partitioned one, a ctid also names an unrelated row in every other partition.
 func (w Worker) deleteExpired(ctx context.Context, table, predicate string, args ...any) (int64, error) {
 	batch := w.RetentionBatchSize
 	if batch < 1 {
@@ -1432,6 +1461,56 @@ func (w Worker) deleteExpired(ctx context.Context, table, predicate string, args
 			return total, err
 		}
 	}
+}
+
+// expireEvents removes the events each site no longer keeps.
+//
+// It asks per site, because that is what the index on (site_id,event_timestamp)
+// answers. As one statement over all sites the limit depended on the row, no
+// index applied, and every hour the whole table was read to find that nothing had
+// expired. It asks per partition because a ctid means nothing across them.
+func (w Worker) expireEvents(ctx context.Context, defaultMonths int) (int64, error) {
+	rows, err := w.DB.Query(ctx, `SELECT s.id,coalesce(p.raw_event_months,$1) FROM sites s LEFT JOIN retention_policies p ON p.site_id=s.id ORDER BY s.id`, defaultMonths)
+	if err != nil {
+		return 0, err
+	}
+	type limit struct {
+		site   uuid.UUID
+		months int
+	}
+	limits, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (limit, error) {
+		var out limit
+		err := row.Scan(&out.site, &out.months)
+		return out, err
+	})
+	if err != nil {
+		return 0, err
+	}
+	longest := 0
+	for _, item := range limits {
+		longest = max(longest, item.months)
+	}
+	if longest == 0 {
+		longest = defaultMonths
+	}
+	// Months that have expired for everybody go as whole tables. A failure here,
+	// a long report in the way for one, does not hold up the rest: the rows are
+	// deleted below, and the failure is still reported.
+	total, partitionErr := database.MaintainEventPartitions(ctx, w.DB, longest)
+	leaves, err := database.EventLeaves(ctx, w.DB)
+	if err != nil {
+		return total, errors.Join(partitionErr, err)
+	}
+	for _, leaf := range leaves {
+		for _, item := range limits {
+			n, err := w.deleteExpired(ctx, leaf.Name, `site_id=$1 AND event_timestamp < now()-make_interval(months=>$2)`, item.site, item.months)
+			total += n
+			if err != nil {
+				return total, errors.Join(partitionErr, err)
+			}
+		}
+	}
+	return total, partitionErr
 }
 
 // cleanup runs one retention pass and records it. The record is the point: the
@@ -1492,8 +1571,11 @@ func (w Worker) cleanupOnce(ctx context.Context) (map[string]int64, error) {
 	if debugDays > 90 {
 		debugDays = 90
 	}
-	if err := drop("raw_events",
-		`event_timestamp < now()-make_interval(months=>coalesce((SELECT p.raw_event_months FROM retention_policies p WHERE p.site_id=raw_events.site_id),$1))`, months); err != nil {
+	n, err := w.expireEvents(ctx, months)
+	if n > 0 {
+		removed["raw_events"] = n
+	}
+	if err != nil {
 		return removed, err
 	}
 	if err := drop("sessions",

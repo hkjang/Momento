@@ -34,6 +34,15 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+	if len(os.Args) > 1 {
+		if os.Args[1] != "partition" {
+			logger.Error("unknown command", "command", os.Args[1])
+			os.Exit(2)
+		}
+		// Before the migration, on purpose: this is run beside a service that is
+		// already up, and has no business changing its schema.
+		os.Exit(partitionCommand(ctx, db, os.Args[2:], os.Stdout))
+	}
 	if err := database.Migrate(ctx, db); err != nil {
 		logger.Error("migration failed", "error", err)
 		os.Exit(1)

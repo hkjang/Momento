@@ -64,6 +64,7 @@ import VisibilityOutlined from "@mui/icons-material/VisibilityOutlined";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Logo } from "./Logo";
 import { useAuth } from "../contexts/AuthContext";
+import { collectionNotice } from "../pages/collectionControl";
 import { useSite } from "../contexts/SiteContext";
 import { useIsFetching } from "@tanstack/react-query";
 import {
@@ -1074,6 +1075,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [collapsedRaw, setCollapsedRaw] = usePreference(NAV_COLLAPSED_KEY);
   const collapsed = desktop && collapsedRaw === "1";
   const online = useOnline();
+  const notice = collectionNotice(site?.collection_control);
   const [helpOpen, setHelpOpen] = useState(false);
   const shortcutState = useRef<ShortcutState>({ pendingSince: null });
   useEffect(() => {
@@ -1607,6 +1609,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
             <Alert severity="warning" icon={<CloudOffRounded />} sx={{ mb: 2 }}>
               네트워크 연결이 끊겼습니다. 연결되면 화면이 다시 불러옵니다 — 그 사이의
               오류 표시는 대부분 이 때문입니다.
+            </Alert>
+          )}
+          {notice && (
+            <Alert severity={notice.severity} sx={{ mb: 2, py: 0.25 }}>
+              {notice.text}
             </Alert>
           )}
           {environment !== "prd" && (

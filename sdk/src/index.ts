@@ -139,6 +139,9 @@ const OFFLINE_KEY = "momento_offline_queue";
 // 260 tracked became 200 persisted and nothing recorded the 60. A number an
 // operator can see beats a gap they cannot.
 const DROPPED_KEY = "momento_dropped_events";
+// What the collector last asked of this tracker, so that a page starts the way
+// the console says rather than the way its snippet did.
+const CONTROL_KEY = "momento_control";
 // How many queued events survive a page load. At the measured 472 bytes each that
 // is about 94KB, well inside a localStorage origin budget.
 const OFFLINE_LIMIT = 200;
@@ -172,6 +175,8 @@ const IDLE_AFTER_MS = 60_000;
 /** Errors reported by one page: in total, and with the same message. */
 const ERRORS_PER_PAGE = 30;
 const SAME_ERROR_PER_PAGE = 5;
+/** However long it was told to be quiet, a tracker asks again after this. */
+const MUTE_MAX_MS = 3_600_000;
 
 /** The collector read the payload and will never accept it. */
 class RejectedPayload extends Error {}
@@ -480,6 +485,10 @@ export class MomentoTracker {
   private slowInteractionSeen = 0;
   private searchState: { query: string; at: number } | null = null;
   private signalsThisPage = 0;
+  /** Quiet until this wall-clock time, because the collector said so. */
+  private mutedUntil = 0;
+  /** Events the console switched off. */
+  private off: string[] = [];
 
   init(options: MomentoOptions) {
     if (!options.siteId || !options.endpoint)
@@ -512,6 +521,7 @@ export class MomentoTracker {
     this.sessionProperties = { ...this.defaultSessionProperties };
     this.migrateLegacyStorage();
     this.consentState = this.readConsentState();
+    this.loadControl();
     this.loadIdentity();
     this.restoreOffline();
     this.reportDropped();
@@ -572,7 +582,7 @@ export class MomentoTracker {
     // Applications call this in the middle of their own work. Whatever goes
     // wrong here, a click handler or a checkout must carry on.
     try {
-      if (!this.canTrack()) return;
+      if (!this.canTrack() || this.off.includes(name)) return;
       this.ensureSession();
       const timestamp = Date.now();
       this.enqueue(
@@ -595,7 +605,7 @@ export class MomentoTracker {
    * after lunch only to close it has not made another visit.
    */
   private trackLate(name: string, properties: Properties) {
-    if (!this.canTrack()) return;
+    if (!this.canTrack() || this.off.includes(name)) return;
     const now = Date.now();
     const timeout = (this.options?.sessionTimeoutMinutes || 30) * 60_000;
     this.enqueue(
@@ -887,7 +897,14 @@ export class MomentoTracker {
         priority: "low",
         signal: controller?.signal,
       });
-      if (response.ok) return;
+      if (response.ok) {
+        try {
+          this.applyControl((await response.json()).control || {});
+        } catch {
+          /* delivered all the same; a proxy may answer in its own words */
+        }
+        return;
+      }
       const message = `collector returned ${response.status}`;
       if ([400, 413, 422].includes(response.status))
         throw new RejectedPayload(message);
@@ -948,8 +965,55 @@ export class MomentoTracker {
     this.debugEnabled = enabled;
   }
 
+  /**
+   * applyControl follows what the console set for this site. It arrives with the
+   * answer to a delivery, so it costs no request. A muted tracker drops what it
+   * has and sends nothing until the time is up; the delivery after that is how it
+   * finds out whether it is still wanted.
+   */
+  private applyControl(control: { mute?: number; off?: string[] }) {
+    const until = control.mute ? Date.now() + control.mute * 1000 : 0;
+    const off = Array.isArray(control.off) ? control.off : [];
+    if (!until && !this.mutedUntil && String(off) === String(this.off)) return;
+    this.mutedUntil = until;
+    this.off = off;
+    if (until) {
+      this.queue = [];
+      this.forgetOffline();
+    }
+    if (!storageAvailable() || !this.isPersistent()) return;
+    const key = this.storageKey(CONTROL_KEY);
+    if (until || off.length) store(key, JSON.stringify({ until, off }));
+    else localStorage.removeItem(key);
+  }
+
+  private loadControl() {
+    if (!storageAvailable() || !this.isPersistent()) return;
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem(this.storageKey(CONTROL_KEY)) || "{}",
+      );
+      this.mutedUntil = Number(saved.until) || 0;
+      this.off = Array.isArray(saved.off) ? saved.off : [];
+    } catch {
+      /* corrupt; the next answer replaces it */
+    }
+    // Not only unsent but not watched for, from the first page that knows.
+    const options = this.options!;
+    if (this.off.includes("web_vital")) options.autoRUM = false;
+    if (this.off.includes("rage_click")) options.frustrationSignals = false;
+    if (this.off.includes("search")) options.searchTracking = false;
+  }
+
+  private isMuted() {
+    const left = this.mutedUntil - Date.now();
+    // A clock that was set back must not turn ten minutes into a year.
+    return left > 0 && left <= MUTE_MAX_MS;
+  }
+
   private canTrack() {
     if (!this.options || this.options.mode === "disabled") return false;
+    if (this.isMuted()) return false;
     if (this.consentState === "denied") return false;
     if (navigator.doNotTrack === "1" && this.consentState !== "granted")
       return false;
@@ -996,12 +1060,15 @@ export class MomentoTracker {
     localStorage.removeItem(this.storageKey(SESSION_KEY));
     localStorage.removeItem(this.storageKey(OFFLINE_KEY));
     localStorage.removeItem(this.storageKey(DROPPED_KEY));
+    localStorage.removeItem(this.storageKey(CONTROL_KEY));
   }
 
   private clearTrackingState() {
     this.queue = [];
     this.sessionDirty = false;
     this.savedOffline = false;
+    // Whether to be quiet was decided for the visitor this no longer is.
+    this.mutedUntil = 0;
     if (this.timer) window.clearTimeout(this.timer);
     this.timer = undefined;
     this.clearIdentityStorage();

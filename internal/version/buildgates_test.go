@@ -57,6 +57,11 @@ func TestBuildGatesInCIHaveALocalCounterpart(t *testing.T) {
 			local: "go test -race ./cmd/... ./internal/...",
 		},
 		{
+			name:  "api tests on partitioned events",
+			ciRun: "MOMENTO_TEST_PARTITIONED=1 go test ./internal/httpapi -skip AtScale",
+			local: "MOMENTO_TEST_PARTITIONED=1 go test ./internal/httpapi -skip AtScale",
+		},
+		{
 			name:  "go vet",
 			ciRun: "go vet ./cmd/... ./internal/...",
 			local: "go vet ./cmd/... ./internal/...",

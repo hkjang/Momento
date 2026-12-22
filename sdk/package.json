@@ -1,6 +1,6 @@
 {
   "name": "@momento-analytics/tracker",
-  "version": "0.34.70",
+  "version": "0.34.71",
   "private": true,
   "type": "module",
   "scripts": {

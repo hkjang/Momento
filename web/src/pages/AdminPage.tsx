@@ -48,6 +48,7 @@ import SchemaRounded from "@mui/icons-material/SchemaRounded";
 import SecurityRounded from "@mui/icons-material/SecurityRounded";
 import SettingsRounded from "@mui/icons-material/SettingsRounded";
 import StorageRounded from "@mui/icons-material/StorageRounded";
+import TuneRounded from "@mui/icons-material/TuneRounded";
 import WarningAmberRounded from "@mui/icons-material/WarningAmberRounded";
 import EditOutlined from "@mui/icons-material/EditOutlined";
 import {
@@ -76,6 +77,8 @@ import { policyRange } from "../components/queryError";
 import { PASSWORD_RULE, passwordWithinBounds } from "./passwordRule";
 import { CIDR_RULE, judgeCIDR } from "./cidrRule";
 import { retentionFieldProps } from "./retentionRule";
+import CollectionControlDialog from "./CollectionControlDialog";
+import { collectionNotice } from "./collectionControl";
 import { SCHEMA_TEXT_HELP, judgeSchemaText } from "./schemaTextRule";
 import {
   describeEventDefinitionError,
@@ -1685,6 +1688,7 @@ function SitesAdmin() {
   const [timezone, setTimezone] = useState("Asia/Seoul");
   const [engagementThreshold, setEngagementThreshold] = useState(10);
   const [editing, setEditing] = useState<Site | null>(null);
+  const [controlling, setControlling] = useState<Site | null>(null);
   const create = useMutation({
     meta: { successMessage: "만들었습니다." },
     mutationFn: () =>
@@ -1818,9 +1822,32 @@ function SitesAdmin() {
                     <Typography fontWeight={720}>{site.name}</Typography>
                     <Chip
                       size="small"
-                      color={site.active ? "success" : "default"}
-                      label={site.active ? "수집 중" : "중지"}
+                      color={
+                        site.active &&
+                        site.collection_control?.collection_enabled !== false
+                          ? "success"
+                          : "default"
+                      }
+                      label={
+                        site.active &&
+                        site.collection_control?.collection_enabled !== false
+                          ? "수집 중"
+                          : "중지"
+                      }
                     />
+                    {site.collection_control?.collection_enabled &&
+                      collectionNotice(site.collection_control) && (
+                        <Chip
+                          size="small"
+                          color="warning"
+                          variant="outlined"
+                          label={
+                            site.collection_control.sample_rate < 100
+                              ? `방문자 ${site.collection_control.sample_rate}%`
+                              : "일부 항목 끔"
+                          }
+                        />
+                      )}
                   </Stack>
                   <Typography
                     className="mono"
@@ -1855,6 +1882,13 @@ function SitesAdmin() {
                     onClick={() => setEditing(site)}
                   >
                     설정
+                  </Button>
+                  <Button
+                    size="small"
+                    startIcon={<TuneRounded />}
+                    onClick={() => setControlling(site)}
+                  >
+                    수집 제어
                   </Button>
                   <Button
                     size="small"
@@ -2028,6 +2062,17 @@ function SitesAdmin() {
       )}
       {sdkGuide && (
         <SiteSDKGuideDialog guide={sdkGuide} close={() => setSDKGuide(null)} />
+      )}
+      {controlling && (
+        <CollectionControlDialog
+          site={controlling}
+          close={() => setControlling(null)}
+          saved={async () => {
+            setControlling(null);
+            await qc.invalidateQueries({ queryKey: ["admin-sites"] });
+            await refresh();
+          }}
+        />
       )}
       {editing && (
         <SiteSettingsDialog

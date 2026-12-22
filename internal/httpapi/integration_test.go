@@ -48,6 +48,17 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := database.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	// The same tests, against events that are split by month. The first package or
+	// test to get here converts the database for all of them.
+	if os.Getenv("MOMENTO_TEST_PARTITIONED") != "" {
+		status, err := database.EventPartitions(ctx, pool)
+		if err == nil && !status.Partitioned {
+			err = database.PartitionEvents(ctx, pool, t.Logf)
+		}
+		if err != nil {
+			t.Fatalf("partition: %v", err)
+		}
+	}
 	return pool
 }
 

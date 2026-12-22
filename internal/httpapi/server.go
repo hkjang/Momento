@@ -136,6 +136,8 @@ func (s *Server) Handler() http.Handler {
 		api.Delete("/api/v1/reports/{id}", s.sessionOnly(s.deleteSavedReport))
 		api.Get("/api/v1/sites/{siteID}/retention", s.admin(s.getRetentionPolicy))
 		api.Put("/api/v1/sites/{siteID}/retention", s.admin(s.putRetentionPolicy))
+		api.Get("/api/v1/sites/{siteID}/collection-control", s.admin(s.getCollectionControl))
+		api.Put("/api/v1/sites/{siteID}/collection-control", s.admin(s.putCollectionControl))
 		api.Get("/api/v1/sites/{siteID}/environments", s.listEnvironments)
 		api.Put("/api/v1/sites/{siteID}/environments/{name}", s.admin(s.putEnvironment))
 		api.Get("/api/v1/sites/{siteID}/event-contracts", s.listEventContracts)
@@ -485,7 +487,7 @@ func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id, err := s.Collector.Accept(r.Context(), req, r.Header.Get("Origin"), ip, r.UserAgent())
+	receipt, err := s.Collector.Receive(r.Context(), req, r.Header.Get("Origin"), ip, r.UserAgent())
 	if errors.Is(err, service.ErrCollectorUnavailable) {
 		// The reason names tables and hosts, and the reader is somebody else's
 		// web page.
@@ -524,7 +526,17 @@ func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": len(req.Events), "receipt_id": id})
+	answer := map[string]any{"accepted": receipt.Accepted}
+	if receipt.ID != 0 {
+		answer["receipt_id"] = receipt.ID
+	}
+	if receipt.Reason != "" {
+		answer["reason"] = receipt.Reason
+	}
+	if receipt.Control != nil {
+		answer["control"] = receipt.Control
+	}
+	writeJSON(w, http.StatusAccepted, answer)
 }
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

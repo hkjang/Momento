@@ -16,7 +16,7 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/CollectRequest'}
       responses:
-        '202': {description: Durable acceptance completed}
+        '202': {description: 'Durable acceptance completed. When the site''s collection control kept nothing, accepted is 0 and reason says why (COLLECTION_STOPPED, SAMPLED_OUT, FEATURE_DISABLED). control, when present, tells the tracker how many seconds to stay quiet (mute) and which events not to send (off)'}
         '400': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {description: Unknown site or environment}
@@ -139,6 +139,29 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/RetentionPolicy'}
       responses: {'200': {description: Updated}, '400': {$ref: '#/components/responses/Error'}}
+  /api/v1/sites/{siteId}/collection-control:
+    parameters: [{$ref: '#/components/parameters/SiteId'}]
+    get:
+      summary: Read what the console asks of the site's trackers
+      responses: {'200': {description: The control and when it was last changed}, '403': {$ref: '#/components/responses/Error'}}
+    put:
+      summary: Stop collection, sample visitors or switch automatic features off
+      # All three fields are required, so that a request that forgets one cannot
+      # stop a site. A change is written to the audit log and the change calendar.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [collection_enabled, sample_rate, disabled_features]
+              properties:
+                collection_enabled: {type: boolean}
+                sample_rate: {type: integer, minimum: 1, maximum: 100, description: Share of visitors that are measured}
+                disabled_features:
+                  type: array
+                  items: {type: string, enum: [clicks, scroll, forms, engagement, errors, vitals, frustration, search]}
+      responses: {'200': {description: The control that applies now}, '400': {$ref: '#/components/responses/Error'}, '403': {$ref: '#/components/responses/Error'}}
   /api/v1/segments:
     get:
       summary: List visible saved segments

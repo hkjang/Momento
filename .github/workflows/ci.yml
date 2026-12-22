@@ -48,6 +48,10 @@ jobs:
       # It costs about ninety seconds here, because these tests wait on a database
       # rather than on the CPU.
       - run: go test -race ./cmd/... ./internal/...
+      # The same API tests against events split by month, which is a choice an
+      # operator makes and every report has to survive. The timing test is left to
+      # the run above.
+      - run: MOMENTO_TEST_PARTITIONED=1 go test ./internal/httpapi -skip AtScale
       - run: go vet ./cmd/... ./internal/...
       - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./cmd/... ./internal/...
       - run: npm ci && npm audit && npm run typecheck && npm test && npm run build

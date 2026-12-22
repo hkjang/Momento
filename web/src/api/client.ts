@@ -1,3 +1,5 @@
+import type { CollectionControl } from "../pages/collectionControl";
+
 export interface User {
   id: string;
   email: string;
@@ -23,6 +25,8 @@ export interface Site {
   created_at: string;
   /** Longest period this site's query policy allows an interactive read to cover. */
   max_exact_days?: number;
+  /** What the console has asked of this site's trackers. */
+  collection_control?: CollectionControl;
 }
 
 export interface SiteEnvironment {

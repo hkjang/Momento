@@ -1,6 +1,6 @@
 # Momento 관리자 가이드
 
-- **문서 버전**: v0.34.39
+- **문서 버전**: v0.34.71
 - **대상**: Momento를 띄워 놓고 지키는 사람 — 시스템 관리자, Security/DevOps 엔지니어, 데이터 보안 담당자.
 - **함께 볼 문서**: 화면 사용법은 [사용자 가이드](USER_GUIDE.md), 폐쇄망 반입 절차는 [오프라인 설치](OFFLINE.md), 구조는 [아키텍처](ARCHITECTURE.md)에 있습니다. 이 문서는 그 내용을 되풀이하지 않고 가리킵니다.
 
@@ -41,7 +41,7 @@
 
 ## 2. 설치
 
-릴리즈 자산(`momento-v0.34.39.tar.gz`와 `.sha256`)으로 처음부터 끝까지 가는 절차입니다. 폐쇄망 반입과 PostgreSQL을 Docker로 돌릴 때의 `shm_size` 주의는 [OFFLINE.md](OFFLINE.md)에 있습니다.
+릴리즈 자산(`momento-v0.34.71.tar.gz`와 `.sha256`)으로 처음부터 끝까지 가는 절차입니다. 폐쇄망 반입과 PostgreSQL을 Docker로 돌릴 때의 `shm_size` 주의는 [OFFLINE.md](OFFLINE.md)에 있습니다.
 
 ### 2.1 요구 사항
 
@@ -57,16 +57,16 @@
 ### 2.2 이미지 적재
 
 ```bash
-sha256sum -c momento-v0.34.39.tar.gz.sha256
-gzip -dc momento-v0.34.39.tar.gz | docker load
-# Loaded image: momento:v0.34.39
+sha256sum -c momento-v0.34.71.tar.gz.sha256
+gzip -dc momento-v0.34.71.tar.gz | docker load
+# Loaded image: momento:v0.34.71
 ```
 
-아카이브는 한 단어(`momento-v0.34.39.tar.gz`), 이미지는 저장소와 태그(`momento:v0.34.39`)입니다. `docker load`가 출력한 이름이 아래에서 쓰는 이름입니다.
+아카이브는 한 단어(`momento-v0.34.71.tar.gz`), 이미지는 저장소와 태그(`momento:v0.34.71`)입니다. `docker load`가 출력한 이름이 아래에서 쓰는 이름입니다.
 
 ### 2.3 compose로 띄우기
 
-저장소의 `compose.yml`은 PostgreSQL 17과 `momento:v0.34.39`를 함께 띄웁니다. 같은 디렉터리에 `.env`를 만듭니다(`.env.example`을 복사).
+저장소의 `compose.yml`은 PostgreSQL 17과 `momento:v0.34.71`를 함께 띄웁니다. 같은 디렉터리에 `.env`를 만듭니다(`.env.example`을 복사).
 
 ```bash
 cp .env.example .env
@@ -309,6 +309,8 @@ pg_restore -h db.internal -U momento -d momento --clean --if-exists momento-2026
 
 **되돌리기**: 마이그레이션은 역방향이 없습니다. 이전 이미지로 돌아가려면 1번의 백업을 `pg_restore`로 복구한 뒤 이전 태그로 컨테이너를 교체합니다. 업그레이드 이후 수집된 이벤트는 그 백업에 없으므로, 되돌리기 전에 SDK 트래픽을 프록시에서 잠시 차단하거나 손실을 감수할지 정합니다.
 
+이벤트를 월별로 분할했다면(5.8) v0.34.70 이하는 그 데이터베이스에서 동작하지 않습니다. 데이터베이스를 그대로 두고 이미지만 내리려면 먼저 `momento partition revert -yes`를 실행합니다.
+
 ### 5.5 정기 작업의 주기
 
 | 작업 | 주기 | 확인하는 곳 |
@@ -332,6 +334,46 @@ pg_restore -h db.internal -U momento -d momento --clean --if-exists momento-2026
 ![Privacy Requests — 요청 생성과 승인이 분리되어 있다](assets/guide/admin-privacy-requests.png)
 
 ---
+
+### 5.8 이벤트 테이블을 월별로 분할하기
+
+`raw_events`를 월 단위 파티션으로 나눕니다. **선택 사항이며 업그레이드만으로는 바뀌지 않습니다.** 분할하면 기간이 지난 달을 행 단위 삭제 대신 테이블째 지우고, 기간을 지정한 리포트는 해당하는 달만 읽습니다. 하루 유입이 적고 보존 삭제가 부담되지 않는다면 서두를 이유가 없습니다.
+
+기존 이벤트는 옮기지 않습니다. 지금 테이블이 그대로 첫 파티션(`raw_events_history`)이 되고, 다음 달부터 매월 새 테이블에 쌓입니다. 따라서 **전환 직후에는 기존 데이터의 크기나 조회 속도가 달라지지 않으며**, 효과는 새 달이 쌓이면서 나타납니다. 추가 디스크도 필요하지 않습니다. 기존 구간은 보존 정책에 따라 비워지다가 마지막 달까지 만료되면 삭제됩니다.
+
+**절차**
+
+1. `pg_dump`로 백업합니다.
+2. 인스턴스가 여럿이면 모두 같은 버전인지 확인합니다. v0.34.70 이하가 하나라도 남아 있으면 전환 뒤 이벤트를 저장하지 못합니다.
+3. 상태를 봅니다. 아무것도 바꾸지 않습니다. `전환 불가`가 나오면 그 이유를 먼저 해결합니다.
+
+   ```bash
+   docker compose exec momento /app/momento partition status
+   ```
+
+4. 전환합니다. 이용이 적은 시간에 실행하십시오.
+
+   ```bash
+   docker compose exec momento /app/momento partition apply -yes
+   ```
+
+| 단계 | 하는 일 | 서비스 영향 |
+| :--- | :--- | :--- |
+| 확인 | 모든 이벤트가 경계 날짜 이전인지 테이블을 한 번 읽음. 크기에 비례해 수 분 걸릴 수 있음 | 수집·조회 계속 |
+| 전환 | 한 트랜잭션에서 이름, 인덱스, 뷰, 권한을 바꾸고 결과를 검증한 뒤 확정 | 보통 1초 안팎. 수집 요청은 Inbox에 계속 저장됨 |
+| 통계 | `ANALYZE raw_events` | 수집·조회 계속 |
+
+긴 리포트가 실행 중이면 3초만 기다렸다가 물러나고 다시 시도합니다. 실패하거나 중단하면 테이블은 원래대로 남으며, 다시 실행하면 됩니다.
+
+**되돌리기**: `momento partition revert -yes`. 경계 이후에 쌓인 이벤트를 기존 테이블로 옮기는 동안 조회는 기다리고 수집은 Inbox에 쌓입니다. 옮길 이벤트가 200만 건을 넘으면 `-force`를 요구합니다. 기존 구간이 보존 정책으로 모두 만료되어 삭제된 뒤에는 되돌릴 수 없습니다.
+
+**전환한 뒤**
+
+- 앞으로 석 달분의 파티션을 매시간 확인해 만들고, 모든 사이트에서 만료된 달을 삭제합니다. 실패하면 `보존 정책` 상단의 직전 보존 작업에 원인이 표시됩니다.
+- 파티션이 준비되지 않은 기간의 이벤트는 `raw_events_default`에 저장되고, 해당 달의 파티션이 만들어질 때 옮겨집니다. 유실되지 않습니다.
+- 같은 이벤트가 두 번 들어와도 한 번만 저장합니다. 이를 위해 분할한 상태에서는 Worker가 인스턴스 전체에서 한 batch씩 처리합니다. 인스턴스를 늘려도 저장 처리량은 늘지 않습니다.
+- PostgreSQL의 `max_locks_per_transaction`은 256을 권장합니다(기본 64, 변경 시 PostgreSQL 재시작). 기간을 지정하지 않은 조회가 모든 파티션과 인덱스를 잠그기 때문입니다.
+- `raw_events`에서 `ctid`로 행을 지우는 SQL은 거절됩니다. `ctid`는 파티션마다 겹쳐 다른 달의 이벤트까지 지우게 됩니다.
 
 ## 6. 장애 대응
 
@@ -591,7 +633,21 @@ Event가 수신 시각보다 한 시간 이상 과거이면 Momento는 Site Time
 - Experiment에는 `experiment_id`, `variant`, Primary Semantic Metric을 지정합니다. 첫 Variant가 Control이며 Lift와 두 비율 정규 근사 Confidence를 제공합니다.
 - Change Calendar에 Release, Deployment, Incident, Campaign, Training, Feature Flag와 조직 변경을 기록하면 분석 시점의 원인 후보를 보존할 수 있습니다.
 
-### 8.19 관리 센터 운영 UX
+### 8.19 수집 제어
+
+`관리 센터 → 사이트 → 수집 제어`에서 서비스를 다시 배포하지 않고 사이트의 수집을 바꿉니다. 서버에서 적용하므로 이미 배포된 이전 tracker에도 효력이 있습니다. 저장 즉시 적용되고, 인스턴스가 여럿이면 다른 인스턴스는 최대 15초 뒤에 따릅니다.
+
+| 설정 | 동작 |
+| :--- | :--- |
+| 수집 중지 | 브라우저와 서버(Server API Key)에서 온 이벤트를 모두 저장하지 않습니다. 응답은 `202`, `reason: COLLECTION_STOPPED`입니다 |
+| 방문자 비율(1~100%) | Visitor ID로 정하므로 한 방문자는 전부 수집되거나 전부 빠집니다. 구매·전환과 서버 이벤트도 함께 빠집니다. 비율을 높이면 기존 방문자는 그대로 남습니다 |
+| 자동 수집 항목 | 클릭, 스크롤, 양식, 참여 시간, 오류, 성능 지표, 불편 신호, 검색을 끕니다. 브라우저 이벤트에만 적용하며 **이름으로 판정하므로** 서비스가 `track("click")`처럼 같은 이름을 직접 보내도 함께 멈춥니다. Page View와 세션은 끌 수 없습니다 |
+
+- 저장하지 않은 이벤트는 되살릴 수 없습니다. 리포트는 샘플링한 수치를 실제 규모로 환산하지 않습니다. 대신 해당 사이트의 모든 화면에 안내를 표시하고, 바꾼 시점을 Change Calendar와 감사 로그에 남깁니다.
+- 설치 코드에서 꺼 둔 항목은 콘솔에서 켤 수 없습니다.
+- 멈춘 브라우저는 10분마다 다음 이벤트를 한 번 보내 재개 여부를 확인합니다. 다시 켠 뒤 최대 10분이 걸립니다.
+
+### 8.20 관리 센터 운영 UX
 
 - `관리 센터` 홈은 현재 Site·Environment의 7일 데이터 품질, 수신·대기·오류, Privacy Request와 Aggregate Job을 운영 브리핑으로 제공합니다.
 - 운영 준비도는 활성 Site, Origin 제한, URL Query 제거, PII 값 정책, 관리자 이중화, OIDC 상태를 점검하며 각 미충족 항목에서 설정 화면으로 바로 이동할 수 있습니다.

@@ -97,8 +97,8 @@ func recall[T any](c *CollectorConfig, key string, load func() (T, error)) (T, e
 func (s CollectorService) site(ctx context.Context, siteKey string) (SiteForCollect, error) {
 	return recall(s.Config, "site|"+siteKey, func() (SiteForCollect, error) {
 		var site SiteForCollect
-		err := s.DB.QueryRow(ctx, `SELECT id,site_key,tracking_key_hash,server_api_key_hash,allowed_domains,least(1000,greatest(1,coalesce((SELECT (value->>'max_events_per_request')::int FROM settings WHERE key='security'),100))),(SELECT value FROM settings WHERE key='privacy'),timezone FROM sites WHERE site_key=$1 AND active`, siteKey).
-			Scan(&site.ID, &site.SiteKey, &site.TrackingHash, &site.ServerKeyHash, &site.AllowedDomains, &site.MaxEvents, &site.PrivacyRaw, &site.Timezone)
+		err := s.DB.QueryRow(ctx, `SELECT id,site_key,tracking_key_hash,server_api_key_hash,allowed_domains,least(1000,greatest(1,coalesce((SELECT (value->>'max_events_per_request')::int FROM settings WHERE key='security'),100))),(SELECT value FROM settings WHERE key='privacy'),timezone,coalesce(c.collection_enabled,true),coalesce(c.sample_rate,100),coalesce(c.disabled_features,'{}') FROM sites LEFT JOIN site_collection_controls c ON c.site_id=sites.id WHERE site_key=$1 AND active`, siteKey).
+			Scan(&site.ID, &site.SiteKey, &site.TrackingHash, &site.ServerKeyHash, &site.AllowedDomains, &site.MaxEvents, &site.PrivacyRaw, &site.Timezone, &site.Control.Enabled, &site.Control.SampleRate, &site.Control.DisabledFeatures)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return site, errors.New("unknown site")
 		}
