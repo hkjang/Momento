@@ -482,6 +482,7 @@ Key를 폐기하거나 만료시키면, 그리고 소유자 계정을 비활성�
 <!-- Momento JavaScript Tracker SDK -->
 <script
   async
+  fetchpriority="low"
   src="https://momento.internal/tracker.js"
   data-site-id="SITE_CORPORATE_001"
   data-environment="prd"
@@ -511,7 +512,31 @@ Key를 폐기하거나 만료시키면, 그리고 소유자 계정을 비활성�
 
 Collector endpoint는 `tracker.js`를 제공한 Origin의 `/collect/v1/events`로 자동 설정됩니다. Page View, SPA History 변경, 클릭, 스크롤, Form, Download, Outbound Link, Error, Heartbeat, LCP/INP/CLS/FCP/TTFB와 Resource Error는 기본 자동 수집됩니다.
 
-각 이벤트에는 `track()` 호출 순간의 URL, 제목, Referrer, Device와 최초 UTM Context가 snapshot으로 저장됩니다. 따라서 1초 배치 전송을 기다리는 동안 SPA Route가 바뀌어도 이전 페이지의 Click이 새 페이지로 잘못 분류되지 않습니다. SDK가 자동 수집하는 URL에서는 Query String과 Fragment를 제거합니다.
+각 이벤트에는 `track()` 호출 순간의 URL, 제목, Referrer, Device와 최초 UTM Context가 snapshot으로 저장됩니다. 따라서 배치 전송(처음 1초, 이후 최대 5초 간격)을 기다리는 동안 SPA Route가 바뀌어도 이전 페이지의 Click이 새 페이지로 잘못 분류되지 않습니다. SDK가 자동 수집하는 URL에서는 Query String과 Fragment를 제거합니다.
+
+#### 서비스 성능에 주는 영향
+
+tracker는 측정 대상 서비스의 화면·네트워크보다 항상 뒤에 섭니다.
+
+- **전송**: 동시에 여는 요청은 1개이고 낮은 우선순위로 보냅니다. 10초 안에 응답이 없으면 끊고, 실패하면 5초부터 최대 5분까지 간격을 늘려 재시도합니다. 다른 Origin으로 보내도 프리플라이트(OPTIONS)가 생기지 않습니다.
+- **화면**: 스크롤 깊이는 최대 0.25초에 한 번만 확인하고 90%에 도달하면 멈춥니다. 이벤트마다 `localStorage`에 쓰지 않으며, 전송은 브라우저가 한가할 때 준비합니다.
+- **상한**: 오류는 페이지당 30건, 같은 메시지는 5건까지 보고합니다. 반복 오류가 난 화면의 `error` 건수는 실제 발생 횟수가 아니라 이 상한까지입니다.
+- **페이지뷰**: 주소가 바뀌지 않는 `replaceState`는 세지 않습니다. 같은 경로에서 Query만 연달아 바꾸면(지도 이동, 필터 조작) 멈춘 뒤 한 번 셉니다.
+
+`async` 스크립트는 화면 표시를 막지 않지만 브라우저의 `load` 이벤트는 스크립트를 받을 때까지 기다립니다. Momento 서버가 멈춘 상황에서도 서비스의 `load`가 늦어지면 안 된다면 `load` 이후에 넣으십시오. 측정 항목은 같고, `load` 전에 떠난 방문만 집계되지 않습니다. 인라인 스크립트이므로 CSP가 `unsafe-inline`을 막는 서비스는 같은 내용을 서비스의 JS 파일에 넣습니다.
+
+```html
+<script>
+  addEventListener("load", function () {
+    var s = document.createElement("script");
+    s.async = true;
+    s.src = "https://momento.internal/tracker.js";
+    s.dataset.siteId = "SITE_CORPORATE_001";
+    s.dataset.environment = "prd";
+    document.head.appendChild(s);
+  });
+</script>
+```
 
 ### 7.1.1 자동 감지되는 Frustration 신호와 사이트 검색
 
@@ -529,7 +554,7 @@ Collector endpoint는 `tracker.js`를 제공한 Origin의 `/collect/v1/events`�
 | `search` | 결과 페이지 질의 문자열에서 검색 인식. `query_length`, `query_words`, `result_count` 전달 |
 | `search_click` | 검색 결과 링크 클릭. 순위를 `position`으로 전달 |
 | `search_refine` | 검색어를 좁히거나 넓혀 재검색. 방향을 `direction`으로 전달 |
-| `collection_dropped` | 오프라인 큐가 저장 한도(200건)를 넘겨 오래된 이벤트를 버렸습니다. 잃어버린 건수를 `events_dropped`로 전달 |
+| `collection_dropped` | 큐가 한도(저장 200건, 메모리 500건)를 넘겨 오래된 이벤트를 버렸거나, 수집기가 계약 위반 등으로 이벤트를 거절했습니다. 잃어버린 건수를 `events_dropped`로 전달 |
 
 `collection_dropped`가 보이면 **해당 구간의 수치는 실제보다 낮습니다.**
 

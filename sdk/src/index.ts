@@ -143,6 +143,76 @@ const DROPPED_KEY = "momento_dropped_events";
 // is about 94KB, well inside a localStorage origin budget.
 const OFFLINE_LIMIT = 200;
 
+/*
+ * Limits on what the tracker may cost the page it is measuring. Every one of
+ * them exists because the unbounded version was paid for by somebody else's
+ * application: its main thread, its connections or its users' battery.
+ */
+/** Events held in memory. An application that tracks in a loop stops here. */
+const MEMORY_LIMIT = 500;
+/** The first events after a quiet spell go out quickly, so a view is live. */
+const FLUSH_DELAY_MS = 1000;
+/** After that, deliveries are at least this far apart unless a batch is full. */
+const FLUSH_GAP_MS = 5000;
+/**
+ * A collector that accepts the connection and never answers must not hold it.
+ * Behind a same-origin proxy on HTTP/1.1 that connection is one of the six the
+ * application itself has.
+ */
+const REQUEST_TIMEOUT_MS = 10_000;
+const RETRY_BASE_MS = 5000;
+const RETRY_MAX_MS = 300_000;
+/** Rate limited, or refused for a reason only an administrator can fix. */
+const RETRY_REFUSED_MS = 60_000;
+/** Browsers refuse a keepalive body beyond 64KB, for all of them together. */
+const KEEPALIVE_BYTES = 60_000;
+const SCROLL_CHECK_MS = 250;
+/** Errors reported by one page: in total, and with the same message. */
+const ERRORS_PER_PAGE = 30;
+const SAME_ERROR_PER_PAGE = 5;
+
+/** The collector read the payload and will never accept it. */
+class RejectedPayload extends Error {}
+
+/** The collector could not take the payload now; `wait` is the least to wait. */
+class DeliveryFailed extends Error {
+  wait: number;
+  constructor(message: string, wait = 0) {
+    super(message);
+    this.wait = wait;
+  }
+}
+
+/**
+ * listen registers a handler that cannot throw into the page. The tracker shares
+ * its listeners' error reporting with the application, and an exception here
+ * would be reported as one of theirs.
+ */
+function listen(
+  name: string,
+  handler: (event: Event) => void,
+  options?: AddEventListenerOptions | boolean,
+) {
+  addEventListener(
+    name,
+    (event: Event) => {
+      try {
+        handler(event);
+      } catch {
+        /* measuring must never break what it measures */
+      }
+    },
+    options,
+  );
+}
+
+/** whenIdle runs work after the page has finished what it is doing. */
+function whenIdle(work: () => void) {
+  if (typeof requestIdleCallback === "function")
+    requestIdleCallback(work, { timeout: 2000 });
+  else work();
+}
+
 function id(): string {
   if (typeof crypto !== "undefined" && crypto.randomUUID)
     return crypto.randomUUID();
@@ -176,10 +246,30 @@ function elapsed(): number {
     : Date.now();
 }
 
+// The probe writes to disk synchronously, and it used to run several times for
+// every event. Whether storage works is decided once per storage object; a write
+// that fails later is handled where it is made.
+let probed: Storage | null = null;
+let probeResult = false;
+
 function storageAvailable(): boolean {
   try {
-    localStorage.setItem("__momento_test", "1");
-    localStorage.removeItem("__momento_test");
+    const storage = localStorage;
+    if (storage === probed) return probeResult;
+    probed = storage;
+    probeResult = false;
+    storage.setItem("__momento_test", "1");
+    storage.removeItem("__momento_test");
+    probeResult = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function store(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
     return true;
   } catch {
     return false;
@@ -202,7 +292,13 @@ function sanitizedURL(raw: string): string {
  * typed or produced by a person, so they share one redactor.
  */
 function redactPII(value: unknown, limit: number): string {
-  return String(value ?? "")
+  let text = String(value ?? "");
+  // An error can carry a whole response body. Only the beginning is kept, so
+  // only the beginning is searched, less whatever the cut left half of: half an
+  // address does not look like one.
+  if (text.length > limit * 4)
+    text = text.slice(0, limit * 4).replace(/\S{1,320}$/, "");
+  return text
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[REDACTED_EMAIL]")
     .replace(/\b\d{6}-?[1-4]\d{6}\b/g, "[REDACTED_ID]")
     .replace(/\b01[016789]-?\d{3,4}-?\d{4}\b/g, "[REDACTED_PHONE]")
@@ -271,6 +367,19 @@ export function resolveEndpoint(
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
 
+/** memo keeps the last answer of a pure function that is asked the same thing. */
+function memo(compute: (raw: string) => string) {
+  let lastRaw: string | undefined;
+  let lastValue = "";
+  return (raw: string) => {
+    if (raw !== lastRaw) {
+      lastValue = compute(raw);
+      lastRaw = raw;
+    }
+    return lastValue;
+  };
+}
+
 function hasTraffic(context: TrafficContext): boolean {
   return Object.values(context).some(Boolean);
 }
@@ -312,6 +421,20 @@ function parseUA() {
 }
 
 export class MomentoTracker {
+  private pageURL = memo(sanitizedURL);
+  private referrerURL = memo(sanitizedURL);
+  private device?: ReturnType<typeof parseUA>;
+  private sending = false;
+  private awaitingIdle = false;
+  private failures = 0;
+  private retryAt = 0;
+  private lastSentAt = -Infinity;
+  private timerAt = 0;
+  private savedOffline = false;
+  private sessionDirty = false;
+  private formsStarted = new WeakSet<Element>();
+  private errorsThisPage = new Map<string, number>();
+  private errorTotal = 0;
   private options: MomentoOptions | null = null;
   private visitorId = "";
   private sessionId = "";
@@ -340,7 +463,7 @@ export class MomentoTracker {
     count: number;
     timer?: number;
   } | null = null;
-  private deadClickPending = false;
+  private deadClick: { sure: boolean; cancel: () => void } | null = null;
   private lastClick: { at: number; properties: Properties } | null = null;
   private formAttempts = new Map<string, number>();
   private lastInvalidForm = { key: "", at: 0 };
@@ -387,6 +510,10 @@ export class MomentoTracker {
     if (this.options.autoRUM && !this.initialized) this.installRUM();
     if (this.options.frustrationSignals && !this.initialized)
       this.installFrustrationSignals();
+    // Last, so that what the other listeners report when the page is hidden is
+    // in the queue by the time it is sent. The final web vitals used to be
+    // recorded just after the exit delivery and were lost with the page.
+    if (!this.initialized) this.installLifecycle();
     const firstRun = !this.initialized;
     this.initialized = true;
     if (this.options.autoTrack) this.track("page_view");
@@ -412,7 +539,7 @@ export class MomentoTracker {
 
   setSessionProperties(properties: Properties = {}) {
     this.sessionProperties = { ...this.sessionProperties, ...properties };
-    this.persistSession();
+    this.persistSession(true);
   }
 
   /**
@@ -432,14 +559,32 @@ export class MomentoTracker {
   }
 
   track(name: string, properties: Properties = {}) {
-    if (!this.canTrack()) return;
-    this.ensureSession();
-    const timestamp = Date.now();
+    // Applications call this in the middle of their own work. Whatever goes
+    // wrong here, a click handler or a checkout must carry on.
+    try {
+      if (!this.canTrack()) return;
+      this.ensureSession();
+      const timestamp = Date.now();
+      this.enqueue(
+        name,
+        { ...properties, ...this.releaseContext() },
+        timestamp,
+      );
+      this.lastEventAt = timestamp;
+      this.sessionDirty = true;
+      this.log("track", name, properties);
+      this.scheduleFlush();
+    } catch (error) {
+      this.log("track failed", error);
+    }
+  }
+
+  private enqueue(name: string, properties: Properties, timestamp: number) {
     this.queue.push({
       id: id(),
       name,
       timestamp,
-      properties: { ...properties, ...this.releaseContext() },
+      properties,
       session_properties: { ...this.sessionProperties },
       context: this.context(),
       debug: this.debugEnabled,
@@ -447,11 +592,18 @@ export class MomentoTracker {
       session_id: this.sessionId,
       visitor_id: this.visitorId,
     });
-    this.lastEventAt = timestamp;
-    this.persistSession();
-    this.log("track", name, properties);
-    if (this.queue.length >= (this.options?.batchSize || 10)) void this.flush();
-    else this.scheduleFlush();
+    const excess = this.queue.length - this.memoryLimit();
+    // Dropped in tenths of the limit, so a loop does not shift the array and
+    // write the counter once per event.
+    if (excess > 0) {
+      const dropped = Math.max(excess, Math.ceil(this.memoryLimit() / 10));
+      this.queue.splice(0, dropped);
+      this.recordDropped(dropped);
+    }
+  }
+
+  private memoryLimit() {
+    return Math.max(MEMORY_LIMIT, (this.options?.batchSize || 10) * 2);
   }
 
   /** collectorURL keeps the absolute and proxied forms in one place. */
@@ -466,7 +618,7 @@ export class MomentoTracker {
    */
   private installCSPDiagnostics() {
     if (typeof addEventListener !== "function") return;
-    addEventListener("securitypolicyviolation", (event: Event) => {
+    listen("securitypolicyviolation", (event) => {
       if (this.cspReported) return;
       const violation = event as SecurityPolicyViolationEvent;
       const blocked = String(violation.blockedURI || "");
@@ -493,26 +645,142 @@ export class MomentoTracker {
     });
   }
 
+  /**
+   * flush sends one batch. Only one request is ever open: a slow collector used
+   * to collect a new one for every event past the tenth, and each of them held a
+   * connection of the page. After a failure it does nothing until the wait is
+   * over, whoever calls it.
+   */
   async flush(useBeacon = false) {
-    if (!this.options || !this.queue.length || !this.canTrack()) return;
+    if (!this.options || !this.canTrack()) return;
+    if (useBeacon) return this.flushOnExit();
+    if (!this.queue.length || this.sending || elapsed() < this.retryAt) return;
+    this.sending = true;
     const events = this.queue.splice(0, this.options.batchSize || 10);
+    const undelivered = new Set(events);
     try {
+      this.persistSession();
       // One payload per session, because the collector reads the session from the
       // payload and applies it to every event in it. A batch restored from the
       // offline queue can hold yesterday's events, and sending those under today's
       // session pulled its start time back to yesterday: a 26 hour session, a
       // landing page from the previous visit, and an average session duration that
       // rose with every reconnection.
-      for (const group of this.groupBySession(events)) {
-        await this.deliver(group, useBeacon);
-      }
-      if (this.queue.length) this.scheduleFlush();
+      let accepted = false;
+      for (const group of this.groupBySession(events))
+        if (await this.deliverOrSplit(group, undelivered)) accepted = true;
+      if (!accepted)
+        throw new DeliveryFailed("every event was rejected", RETRY_REFUSED_MS);
+      this.failures = 0;
+      this.retryAt = 0;
+      if (this.savedOffline && !this.queue.length) this.forgetOffline();
     } catch (error) {
-      // The whole batch goes back, including groups already sent. Redelivery is
-      // safe: every event carries an id and the collector ignores one it has.
-      this.queue.unshift(...events);
+      // Consent can be withdrawn while a request is open, and what it carried is
+      // no longer ours to keep.
+      if (this.canTrack())
+        this.queue.unshift(...events.filter((e) => undelivered.has(e)));
+      this.failures += 1;
+      const wait = Math.min(
+        RETRY_MAX_MS,
+        RETRY_BASE_MS * 2 ** Math.min(this.failures - 1, 10),
+      );
+      // Spread out, so every open tab does not return at once to a collector
+      // that has just come back.
+      this.retryAt =
+        elapsed() +
+        Math.max(
+          wait * (0.5 + Math.random() / 2),
+          error instanceof DeliveryFailed ? error.wait : 0,
+        );
       this.saveOffline();
       this.log("delivery failed; queued offline", error);
+    } finally {
+      this.sending = false;
+      this.lastSentAt = elapsed();
+      if (this.queue.length) this.scheduleFlush();
+    }
+  }
+
+  /**
+   * deliverOrSplit sends a group and, when the collector rejects its content,
+   * looks for the event at fault by halves. One event that breaks its contract
+   * used to be sent again with its whole batch for ever, and nothing behind it
+   * was delivered.
+   */
+  private async deliverOrSplit(
+    group: QueuedEvent[],
+    undelivered: Set<QueuedEvent>,
+  ): Promise<boolean> {
+    try {
+      await this.deliver(group);
+      for (const event of group) undelivered.delete(event);
+      return true;
+    } catch (error) {
+      if (!(error instanceof RejectedPayload)) throw error;
+      if (group.length === 1) {
+        undelivered.delete(group[0]);
+        this.recordDropped(1);
+        this.log("event rejected", group[0].name, error);
+        return false;
+      }
+      const half = group.length >> 1;
+      const first = await this.deliverOrSplit(group.slice(0, half), undelivered);
+      const second = await this.deliverOrSplit(group.slice(half), undelivered);
+      return first || second;
+    }
+  }
+
+  /**
+   * flushOnExit hands everything to the browser as the page is hidden. It used
+   * to send one batch and leave the rest to a timer that a closing page never
+   * runs.
+   */
+  private flushOnExit() {
+    this.persistSession(true);
+    if (!this.queue.length) return;
+    const events = this.queue.splice(0);
+    const undelivered = new Set(events);
+    try {
+      // sendBeacon reports whether the browser accepted the payload, never
+      // whether it arrived, and there is no callback that would say. Measured:
+      // after an accepted beacon nothing was left in storage, so a beacon that
+      // never went out took the batch with it — and the batch at page exit holds
+      // the last page view, the exit page and a completed purchase.
+      //
+      // Being offline, or having just been refused, is the case where the outcome
+      // is known in advance, and it is the case the offline queue exists for. A
+      // browser killed hard while online can still lose an accepted beacon;
+      // nothing the page can observe would tell it so.
+      if (navigator.onLine === false)
+        throw new Error("offline when the page was hidden");
+      if (this.failures && this.isPersistent() && storageAvailable())
+        throw new Error("the collector was failing when the page was hidden");
+      const size = this.options?.batchSize || 10;
+      for (const group of this.groupBySession(events))
+        for (let at = 0; at < group.length; at += size) {
+          const part = group.slice(at, at + size);
+          let payload = "";
+          try {
+            payload = this.payload(part);
+          } catch {
+            this.recordDropped(part.length);
+          }
+          if (
+            payload &&
+            !navigator.sendBeacon?.(
+              this.collectorURL(),
+              new Blob([payload], { type: "text/plain;charset=UTF-8" }),
+            )
+          )
+            throw new Error("sendBeacon rejected payload");
+          for (const event of part) undelivered.delete(event);
+        }
+      if (this.savedOffline) this.forgetOffline();
+    } catch (error) {
+      this.queue.unshift(...events.filter((e) => undelivered.has(e)));
+      this.saveOffline();
+      this.scheduleFlush();
+      this.log("exit delivery failed; queued offline", error);
     }
   }
 
@@ -530,9 +798,9 @@ export class MomentoTracker {
     return [...groups.values()];
   }
 
-  private async deliver(events: QueuedEvent[], useBeacon: boolean) {
+  private payload(events: QueuedEvent[]): string {
     const first = events[0];
-    const payload = JSON.stringify({
+    return JSON.stringify({
       site_id: this.options!.siteId,
       environment: this.options!.environment,
       visitor_id: first?.visitor_id || this.visitorId,
@@ -545,34 +813,47 @@ export class MomentoTracker {
       // repeated on each event.
       events: events.map(({ session_id, visitor_id, ...event }) => event),
     });
-    if (useBeacon && navigator.sendBeacon) {
-      // sendBeacon reports whether the browser accepted the payload, never
-      // whether it arrived, and there is no callback that would say. Measured:
-      // after an accepted beacon nothing was left in storage, so a beacon that
-      // never went out took the batch with it — and the batch at page exit holds
-      // the last page view, the exit page and a completed purchase.
-      //
-      // Being offline is the one case where the outcome is known in advance, and
-      // it is the case the offline queue exists for. Treating it as the failure it
-      // is keeps the queue, and the next page load sends it. A browser killed hard
-      // while online can still lose an accepted beacon; nothing the page can
-      // observe would tell it so.
-      if (navigator.onLine === false)
-        throw new Error("offline when the page was hidden");
-      const ok = navigator.sendBeacon(
-        this.collectorURL(),
-        new Blob([payload], { type: "text/plain;charset=UTF-8" }),
-      );
-      if (!ok) throw new Error("sendBeacon rejected payload");
-      return;
+  }
+
+  private async deliver(events: QueuedEvent[]) {
+    let body: string;
+    try {
+      body = this.payload(events);
+    } catch (error) {
+      // A property that cannot be written as JSON never will be.
+      throw new RejectedPayload(String(error));
     }
-    const response = await fetch(this.collectorURL(), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: payload,
-      keepalive: true,
-    });
-    if (!response.ok) throw new Error(`collector returned ${response.status}`);
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : undefined;
+    const timeout = window.setTimeout(
+      () => controller?.abort(),
+      REQUEST_TIMEOUT_MS,
+    );
+    try {
+      const response = await fetch(this.collectorURL(), {
+        method: "POST",
+        // Plain text is what keeps this a simple request. As application/json
+        // every delivery to another origin was preceded by an OPTIONS request,
+        // so the page paid two round trips for one. The collector reads the body
+        // as JSON either way, as it always has for beacons.
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body,
+        keepalive: new Blob([body]).size < KEEPALIVE_BYTES,
+        // Behind everything the application itself is loading.
+        priority: "low",
+        signal: controller?.signal,
+      });
+      if (response.ok) return;
+      const message = `collector returned ${response.status}`;
+      if ([400, 413, 422].includes(response.status))
+        throw new RejectedPayload(message);
+      throw new DeliveryFailed(
+        message,
+        response.status < 500 ? RETRY_REFUSED_MS : 0,
+      );
+    } finally {
+      window.clearTimeout(timeout);
+    }
   }
 
   consent = {
@@ -580,7 +861,7 @@ export class MomentoTracker {
       const wasTracking = this.canTrack();
       this.consentState = "granted";
       if (storageAvailable())
-        localStorage.setItem(this.storageKey(CONSENT_KEY), "granted");
+        store(this.storageKey(CONSENT_KEY), "granted");
       // Keep the acquisition captured when the SDK first loaded. A visitor can
       // move to another SPA route while the consent banner is still open.
       this.loadIdentity(true);
@@ -589,7 +870,7 @@ export class MomentoTracker {
     deny: () => {
       this.consentState = "denied";
       if (storageAvailable())
-        localStorage.setItem(this.storageKey(CONSENT_KEY), "denied");
+        store(this.storageKey(CONSENT_KEY), "denied");
       this.clearTrackingState();
     },
     revoke: () => {
@@ -661,7 +942,7 @@ export class MomentoTracker {
       const scoped = this.storageKey(key);
       if (localStorage.getItem(scoped) !== null) continue;
       const legacy = localStorage.getItem(key);
-      if (legacy !== null) localStorage.setItem(scoped, legacy);
+      if (legacy !== null) store(scoped, legacy);
     }
   }
 
@@ -675,6 +956,8 @@ export class MomentoTracker {
 
   private clearTrackingState() {
     this.queue = [];
+    this.sessionDirty = false;
+    this.savedOffline = false;
     if (this.timer) window.clearTimeout(this.timer);
     this.timer = undefined;
     this.clearIdentityStorage();
@@ -694,8 +977,7 @@ export class MomentoTracker {
     this.visitorId = persistent
       ? localStorage.getItem(this.storageKey(VISITOR_KEY)) || id()
       : id();
-    if (persistent)
-      localStorage.setItem(this.storageKey(VISITOR_KEY), this.visitorId);
+    if (persistent) store(this.storageKey(VISITOR_KEY), this.visitorId);
     if (persistent) {
       try {
         const s = JSON.parse(
@@ -734,24 +1016,25 @@ export class MomentoTracker {
       this.lastEventAt = timestamp;
       this.acquisition = acquisition || this.detectTraffic();
       this.sessionProperties = { ...this.defaultSessionProperties };
-      if (this.canTrack())
-        this.queue.push({
-          id: id(),
-          name: "session_start",
-          timestamp,
-          properties: this.releaseContext(),
-          session_properties: { ...this.sessionProperties },
-          context: this.context(),
-          debug: this.debugEnabled,
-          contract_version: this.options?.contractVersion || 1,
-          session_id: this.sessionId,
-          visitor_id: this.visitorId,
-        });
+      if (this.canTrack()) {
+        this.enqueue("session_start", this.releaseContext(), timestamp);
+        // A new session is written at once: another tab, or the next page, has
+        // to continue it rather than start its own.
+        this.persistSession(true);
+      }
     }
   }
-  private persistSession() {
+
+  /**
+   * persistSession writes the session if it changed. It is called when a batch is
+   * sent and when the page is hidden rather than for every event, because a
+   * localStorage write is synchronous and a click handler waited for it.
+   */
+  private persistSession(force = false) {
+    if (!force && !this.sessionDirty) return;
+    this.sessionDirty = false;
     if (storageAvailable() && this.isPersistent()) {
-      localStorage.setItem(
+      store(
         this.storageKey(SESSION_KEY),
         JSON.stringify({
           id: this.sessionId,
@@ -777,32 +1060,61 @@ export class MomentoTracker {
   private context() {
     return {
       page: {
-        url: sanitizedURL(location.href),
+        url: this.pageURL(location.href),
         title: document.title,
-        referrer: sanitizedURL(document.referrer),
+        referrer: this.referrerURL(document.referrer),
       },
-      device: parseUA(),
+      device: (this.device ||= parseUA()),
       traffic: { ...this.acquisition },
     };
   }
+  /** scheduleFlush arranges the next delivery, sooner when a batch is full. */
   private scheduleFlush() {
-    if (this.timer) return;
+    // A busy page can keep an idle callback waiting while events go on arriving.
+    // One is enough: each further one became a request carrying a single event.
+    if (this.sending || this.awaitingIdle || !this.queue.length) return;
+    const now = elapsed();
+    const full = this.queue.length >= (this.options?.batchSize || 10);
+    const at = Math.max(
+      this.retryAt,
+      this.lastSentAt + (full ? FLUSH_DELAY_MS : FLUSH_GAP_MS),
+      full ? now : now + FLUSH_DELAY_MS,
+    );
+    if (this.timer) {
+      if (this.timerAt <= at) return;
+      window.clearTimeout(this.timer);
+    }
+    this.timerAt = at;
     this.timer = window.setTimeout(() => {
       this.timer = undefined;
-      void this.flush();
-    }, 1000);
+      this.awaitingIdle = true;
+      whenIdle(() => {
+        this.awaitingIdle = false;
+        void this.flush();
+      });
+    }, at - now);
   }
   private saveOffline() {
     if (!storageAvailable() || !this.isPersistent()) return;
-    try {
-      const kept = this.queue.slice(-OFFLINE_LIMIT);
-      this.recordDropped(this.queue.length - kept.length);
-      localStorage.setItem(this.storageKey(OFFLINE_KEY), JSON.stringify(kept));
-    } catch {
-      // A quota failure loses the whole queue, which is the same silent gap as
-      // the cap, so it is counted the same way.
-      this.recordDropped(this.queue.length);
+    const excess = this.queue.length - OFFLINE_LIMIT;
+    if (excess > 0) {
+      this.queue.splice(0, excess);
+      this.recordDropped(excess);
     }
+    try {
+      this.savedOffline = store(
+        this.storageKey(OFFLINE_KEY),
+        JSON.stringify(this.queue),
+      );
+    } catch {
+      this.savedOffline = false;
+    }
+  }
+
+  /** forgetOffline removes the saved copy of events that have been delivered. */
+  private forgetOffline() {
+    this.savedOffline = false;
+    if (storageAvailable()) localStorage.removeItem(this.storageKey(OFFLINE_KEY));
   }
 
   /** recordDropped remembers events that were lost so a later delivery can say so. */
@@ -891,6 +1203,7 @@ export class MomentoTracker {
   }
 
   private installRUM() {
+    const observers: PerformanceObserver[] = [];
     const observe = (
       type: string,
       callback: (entries: PerformanceEntry[]) => void,
@@ -901,6 +1214,7 @@ export class MomentoTracker {
           callback(list.getEntries()),
         );
         observer.observe({ type, buffered: true });
+        observers.push(observer);
       } catch {
         /* browser does not support this entry type */
       }
@@ -946,8 +1260,10 @@ export class MomentoTracker {
       if (lastLCP) this.trackVital("LCP", lastLCP);
       this.trackVital("CLS", cls);
       if (maxINP) this.trackVital("INP", maxINP);
+      // Reported once, so there is nothing left to watch for.
+      for (const observer of observers) observer.disconnect();
     };
-    addEventListener("visibilitychange", () => {
+    listen("visibilitychange", () => {
       if (document.visibilityState === "hidden") emitFinalVitals();
     });
 
@@ -962,7 +1278,10 @@ export class MomentoTracker {
       this.trackVital("page_load", entry.loadEventEnd || entry.duration);
     };
     if (document.readyState === "complete") window.setTimeout(navigation, 0);
-    else addEventListener("load", navigation, { once: true });
+    // After the load event rather than inside it: loadEventEnd is still zero there,
+    // and the application's own load handlers come first.
+    else
+      listen("load", () => window.setTimeout(navigation, 0), { once: true });
   }
 
   /**
@@ -977,12 +1296,24 @@ export class MomentoTracker {
     this.lastRouteAt = elapsed();
     this.lastRoutePath =
       typeof location !== "undefined" ? location.pathname : "";
+    let lastHref = location.href;
     const fire = (kind: RouteKind) => {
+      const href = location.href;
+      // Frameworks call replaceState to store state against the address already
+      // showing, some of them on every scroll. Nothing moved.
+      if (kind === "replace" && href === lastHref) return;
+      lastHref = href;
       const previousAt = this.lastRouteAt;
       const previousPath = this.lastRoutePath;
       this.lastRouteAt = elapsed();
       this.lastRoutePath = location.pathname;
-      this.signalsThisPage = 0;
+      // Rewriting the query of the page already open is not another page, and
+      // must not reopen the limits that apply to one.
+      if (kind !== "replace" || location.pathname !== previousPath) {
+        this.signalsThisPage = 0;
+        this.errorsThisPage.clear();
+        this.errorTotal = 0;
+      }
       for (const hook of this.routeHooks) {
         try {
           hook(kind, previousAt, previousPath);
@@ -1002,7 +1333,7 @@ export class MomentoTracker {
         return value;
       } as History[typeof method];
     }
-    addEventListener("popstate", () => fire("pop"));
+    listen("popstate", () => fire("pop"));
   }
 
   private onRoute(
@@ -1023,8 +1354,18 @@ export class MomentoTracker {
         undefined,
       feature: target.dataset?.analyticsFeature || undefined,
     };
-    if (this.options?.collectElementText)
-      props.element_text = target.innerText?.trim().slice(0, 100) || undefined;
+    // textContent, because innerText has to lay the page out to answer, and only
+    // for a control: a click on empty space would read the text of the document.
+    if (
+      this.options?.collectElementText &&
+      target.closest?.(INTERACTIVE_SELECTOR)
+    )
+      props.element_text =
+        (target.textContent ?? target.innerText ?? "")
+          .slice(0, 1000)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 100) || undefined;
     return props;
   }
 
@@ -1039,11 +1380,23 @@ export class MomentoTracker {
   }
 
   private installAutoTracking() {
-    this.onRoute(() => {
+    let pageView: number | undefined;
+    let scrollCheck: number | undefined;
+    this.onRoute((kind, _at, previousPath) => {
       this.trackedScroll.clear();
-      window.setTimeout(() => this.track("page_view"), 0);
+      window.clearTimeout(scrollCheck);
+      scrollCheck = undefined;
+      // A redirect pushes and replaces in one go. That is one page.
+      window.clearTimeout(pageView);
+      // A map or a filter rewrites its query many times a second while somebody
+      // drags it; that is one view, once it settles.
+      const settling = kind === "replace" && location.pathname === previousPath;
+      pageView = window.setTimeout(
+        () => this.track("page_view"),
+        settling ? 500 : 0,
+      );
     });
-    addEventListener(
+    listen(
       "click",
       (event) => {
         const element = event.target as HTMLElement | null;
@@ -1071,38 +1424,52 @@ export class MomentoTracker {
       },
       { capture: true },
     );
-    addEventListener(
+    // Reading scrollHeight makes the browser finish any layout that is pending. On
+    // every scroll event, that is a forced layout in the frames where the page can
+    // least afford one; four times a second is enough to know how far down
+    // somebody got, and once the last threshold is reached there is nothing to ask.
+    const thresholds = [25, 50, 75, 90];
+    const measureScroll = () => {
+      scrollCheck = undefined;
+      const max = document.documentElement.scrollHeight - innerHeight;
+      if (max <= 0) return;
+      const depth = Math.round((scrollY / max) * 100);
+      for (const threshold of thresholds)
+        if (depth >= threshold && !this.trackedScroll.has(threshold)) {
+          this.trackedScroll.add(threshold);
+          this.track("scroll", { percent: threshold });
+        }
+    };
+    listen(
       "scroll",
       () => {
-        const max = document.documentElement.scrollHeight - innerHeight;
-        if (max <= 0) return;
-        const depth = Math.round((scrollY / max) * 100);
-        for (const threshold of [25, 50, 75, 90])
-          if (depth >= threshold && !this.trackedScroll.has(threshold)) {
-            this.trackedScroll.add(threshold);
-            this.track("scroll", { percent: threshold });
-          }
+        if (scrollCheck || this.trackedScroll.size === thresholds.length)
+          return;
+        scrollCheck = window.setTimeout(measureScroll, SCROLL_CHECK_MS);
       },
       { passive: true },
     );
-    addEventListener("focusin", (event) => {
-      const form = (event.target as Element | null)?.closest("form");
-      if (form && !form.dataset.momentoStarted) {
-        form.dataset.momentoStarted = "1";
+    listen("focusin", (event) => {
+      const form = (event.target as Element | null)?.closest?.("form");
+      // Remembered here and not as an attribute on the form: writing to the page
+      // wakes its mutation observers and breaks a framework's hydration.
+      if (form && !this.formsStarted.has(form)) {
+        this.formsStarted.add(form);
         this.track("form_start", {
           form_id: form.id || form.getAttribute("name"),
         });
       }
     });
-    addEventListener("submit", (event) => {
+    listen("submit", (event) => {
       const form = event.target as HTMLFormElement;
       this.track("form_submit", { form_id: form.id || form.name });
     });
-    addEventListener(
+    listen(
       "error",
       (event) => {
         const error = event as ErrorEvent;
         if (error.message) {
+          if (!this.mayReportError(error.message)) return;
           this.track("error", {
             message: this.options?.sanitizeErrorMessages
               ? sanitizedError(error.message)
@@ -1116,6 +1483,7 @@ export class MomentoTracker {
         }
         const target = event.target as
           (HTMLElement & { src?: string; href?: string }) | null;
+        if (!this.mayReportError(target?.src || target?.href || "")) return;
         if (target)
           this.track("resource_error", {
             resource: sanitizedURL(target.src || target.href || ""),
@@ -1125,19 +1493,17 @@ export class MomentoTracker {
       },
       true,
     );
-    addEventListener("unhandledrejection", (event) => {
+    listen("unhandledrejection", (event) => {
+      const reason = String((event as PromiseRejectionEvent).reason);
+      if (!this.mayReportError(reason)) return;
       this.track("error", {
         message: this.options?.sanitizeErrorMessages
-          ? sanitizedError(event.reason)
-          : String(event.reason),
+          ? sanitizedError(reason)
+          : reason,
         type: "unhandledrejection",
       });
       this.reportErrorAfterClick("unhandledrejection");
     });
-    addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") void this.flush(true);
-    });
-    addEventListener("online", () => void this.flush());
     window.setInterval(
       () => {
         if (document.visibilityState === "visible")
@@ -1147,6 +1513,34 @@ export class MomentoTracker {
       },
       (this.options?.heartbeatSeconds || 15) * 1000,
     );
+  }
+
+  /**
+   * mayReportError stops counting a failure that is on a loop. An exception in a
+   * render or an animation frame arrives sixty times a second, and reporting each
+   * one gave a page that was already struggling a second problem.
+   */
+  private mayReportError(message: string): boolean {
+    if (!this.canTrack() || this.errorTotal >= ERRORS_PER_PAGE) return false;
+    const key = message.slice(0, 200);
+    const seen = this.errorsThisPage.get(key) || 0;
+    if (seen >= SAME_ERROR_PER_PAGE) return false;
+    this.errorsThisPage.set(key, seen + 1);
+    this.errorTotal += 1;
+    return true;
+  }
+
+  /** installLifecycle delivers what is left when the page goes away. */
+  private installLifecycle() {
+    if (typeof addEventListener !== "function") return;
+    listen("visibilitychange", () => {
+      if (document.visibilityState === "hidden") void this.flush(true);
+    });
+    listen("online", () => {
+      this.failures = 0;
+      this.retryAt = 0;
+      this.scheduleFlush();
+    });
   }
 
   /**
@@ -1170,7 +1564,7 @@ export class MomentoTracker {
       });
     });
 
-    addEventListener("submit", (event) => {
+    listen("submit", (event) => {
       const form = event.target as HTMLFormElement | null;
       if (!form) return;
       const key = this.formKey(form);
@@ -1184,7 +1578,7 @@ export class MomentoTracker {
       });
     });
 
-    addEventListener(
+    listen(
       "invalid",
       (event) => {
         const field = event.target as HTMLElement | null;
@@ -1282,19 +1676,23 @@ export class MomentoTracker {
    * time: the observer is attached on demand and disconnected immediately.
    */
   private checkDeadClick(target: HTMLElement) {
-    if (this.deadClickPending) return;
     if (typeof MutationObserver === "undefined") return;
-    if (!looksClickable(target)) return;
+    // Whether anything else looks clickable depends on its computed style, and
+    // asking for that inside a click can make the browser recalculate the page's.
+    // So it is asked at the end, and only if nothing happened.
+    const sure = !!target.closest?.(INTERACTIVE_SELECTOR);
+    if (this.deadClick && (this.deadClick.sure || !sure)) return;
     const anchor = target.closest?.("a") as HTMLAnchorElement | null;
     if (anchor?.href) return;
     const type = (target as HTMLInputElement).type;
     if (type === "submit" || type === "reset" || type === "file") return;
     if (target.closest?.("[data-momento-ignore-dead-click]")) return;
-    this.deadClickPending = true;
-    let mutated = false;
-    const observer = new MutationObserver(() => {
-      mutated = true;
-    });
+    // A click that may not have been on anything gives way to one that was.
+    this.deadClick?.cancel();
+    // The first change answers the question. Watching on for the rest of the
+    // window made the browser record every change an application made after a
+    // click, and those are its busiest moments.
+    const observer = new MutationObserver(() => cancel());
     try {
       observer.observe(document.documentElement, {
         childList: true,
@@ -1303,7 +1701,6 @@ export class MomentoTracker {
         characterData: true,
       });
     } catch {
-      this.deadClickPending = false;
       return;
     }
     const before = {
@@ -1311,19 +1708,28 @@ export class MomentoTracker {
       scroll: typeof scrollY === "number" ? scrollY : 0,
       focus: document.activeElement,
     };
-    window.setTimeout(() => {
+    const check = {
+      sure,
+      cancel: () => cancel(),
+    };
+    const cancel = () => {
       observer.disconnect();
-      this.deadClickPending = false;
-      if (mutated) return;
+      window.clearTimeout(timer);
+      if (this.deadClick === check) this.deadClick = null;
+    };
+    const timer = window.setTimeout(() => {
+      cancel();
       if (location.href !== before.url) return;
       if ((typeof scrollY === "number" ? scrollY : 0) !== before.scroll) return;
       if (document.activeElement !== before.focus) return;
       if (window.getSelection?.()?.toString()) return;
+      if (!sure && !looksClickable(target)) return;
       this.signal("dead_click", {
         ...this.elementProperties(target),
         waited_ms: DEAD_CLICK_WINDOW_MS,
       });
     }, DEAD_CLICK_WINDOW_MS);
+    this.deadClick = check;
   }
 
   /** reportErrorAfterClick links a failure to the action that preceded it. */

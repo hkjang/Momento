@@ -465,7 +465,7 @@ func (s *Server) trackingCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func trackingSnippet(endpoint, siteID, environment, mode string) string {
-	return fmt.Sprintf(`<script async src="%s/tracker.js" data-site-id="%s" data-environment="%s" data-contract-version="1" data-mode="%s" data-auto-rum="true"></script>`,
+	return fmt.Sprintf(`<script async fetchpriority="low" src="%s/tracker.js" data-site-id="%s" data-environment="%s" data-contract-version="1" data-mode="%s" data-auto-rum="true"></script>`,
 		html.EscapeString(strings.TrimSuffix(endpoint, "/")),
 		html.EscapeString(siteID),
 		html.EscapeString(environment),

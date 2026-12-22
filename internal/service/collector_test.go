@@ -263,22 +263,19 @@ func TestEventRevenue(t *testing.T) {
 // that turned on a strict contract lost the first batch of every session — the
 // session start, the first page view, and any conversion that shared the batch —
 // and the check that was meant to catch it never looked at that line. It now
-// matches both ways an event reaches the queue.
+// matches enqueue() too, which is the only other way onto the queue.
 func TestAutomaticEventsCoverEverythingTheTrackerEmits(t *testing.T) {
 	source, err := os.ReadFile(filepath.Join("..", "..", "sdk", "src", "index.ts"))
 	if err != nil {
 		t.Skipf("tracker source is not available: %v", err)
 	}
-	emitted := regexp.MustCompile(`(?:(?:track|signal)\("([a-z_]+)"|name: "([a-z_]+)")`).FindAllStringSubmatch(string(source), -1)
+	emitted := regexp.MustCompile(`(?:track|signal|enqueue)\(\s*"([a-z_]+)"`).FindAllStringSubmatch(string(source), -1)
 	if len(emitted) < 20 {
 		t.Fatalf("found only %d emitted events, the pattern no longer matches the tracker", len(emitted))
 	}
 	seen := map[string]bool{}
 	for _, match := range emitted {
 		name := match[1]
-		if name == "" {
-			name = match[2]
-		}
 		if name == "" || seen[name] {
 			continue
 		}

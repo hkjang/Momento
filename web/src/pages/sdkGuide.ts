@@ -40,6 +40,7 @@ export function buildSDKSnippet(options: SDKSnippetOptions) {
     "<!-- Momento JavaScript SDK: <head> 안에 추가 -->",
     "<script",
     "  async",
+    '  fetchpriority="low"',
     `  src="${escapeAttribute(endpoint)}/tracker.js"`,
     `  data-site-id="${escapeAttribute(options.siteId)}"`,
     `  data-environment="${escapeAttribute(options.environment)}"`,

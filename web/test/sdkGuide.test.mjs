@@ -129,3 +129,15 @@ test("설치 코드는 사이트의 Session Timeout을 담아 tracker에 전달�
     "기본값과 같으면 속성을 넣지 않아 스니펫이 불필요하게 길어지지 않는다",
   );
 });
+
+test("설치 코드는 서비스의 자체 리소스보다 낮은 우선순위로 tracker를 받는다", async () => {
+  const { buildSDKSnippet } = await import("../src/pages/sdkGuide.ts");
+  const snippet = buildSDKSnippet({
+    endpoint: "https://momento.internal",
+    siteId: "SITE_1",
+    environment: "prd",
+    mode: "full",
+  });
+  assert.match(snippet, /\basync\b/);
+  assert.match(snippet, /fetchpriority="low"/);
+});

@@ -251,7 +251,10 @@ func (a Automation) buildPayload(ctx context.Context, delivery scheduledDelivery
 		if tzErr != nil {
 			return nil, tzErr
 		}
-		previousFrom, previousTo := insight.PreviousRange(from, to, location)
+		// The period includes today, so the one before it is cut at the same
+		// point, as on the screen. Against the whole of it every morning's
+		// delivery reported a fall.
+		previousFrom, previousTo, partial := insight.ComparableRange(from, to, time.Now().Truncate(time.Minute), location)
 		reporter := insight.New(a.DB)
 		current, err := reporter.Metrics(ctx, delivery.SiteID, environment, from, to)
 		if err != nil {
@@ -263,8 +266,9 @@ func (a Automation) buildPayload(ctx context.Context, delivery scheduledDelivery
 		}
 		data = map[string]any{
 			"current": insight.MetricMap(current), "previous": insight.MetricMap(previous),
-			"change_percent": insight.MetricChange(current, previous),
-			"previous_from":  previousFrom, "previous_to": previousTo,
+			"change_percent":     insight.MetricChange(current, previous),
+			"comparison_partial": partial,
+			"previous_from":      previousFrom, "previous_to": previousTo,
 			"from": from, "to": to,
 		}
 		if delivery.ReportKind == "insights" {

@@ -20,6 +20,7 @@ import (
 	"github.com/hkjang/Momento/internal/model"
 	privacypolicy "github.com/hkjang/Momento/internal/privacy"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -69,6 +70,26 @@ type SiteForCollect struct {
 
 type CollectorService struct{ DB *pgxpool.Pool }
 
+// ErrCollectorUnavailable marks a refusal that says nothing about the payload:
+// the database could not be reached, or gave up. The tracker keeps what it sent
+// and tries again later, where a payload that is wrong is given up on — so a
+// restart answered as a bad request would lose the events it happened to meet.
+var ErrCollectorUnavailable = errors.New("the collector is temporarily unavailable")
+
+// ErrUnknownEnvironment is a site that has not registered the environment its
+// snippet names. An administrator fixes it; the payload is not at fault.
+var ErrUnknownEnvironment = errors.New("unknown or inactive environment")
+
+func unavailable(err error) error {
+	// Class 22 is the database refusing the data itself — a NUL in a string is
+	// the usual one. Sent again it would be refused again.
+	var refused *pgconn.PgError
+	if errors.As(err, &refused) && strings.HasPrefix(refused.Code, "22") {
+		return errors.New("events contain data that cannot be stored")
+	}
+	return fmt.Errorf("%w: %w", ErrCollectorUnavailable, err)
+}
+
 func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, origin, clientIP, userAgent string) (int64, error) {
 	if req.Environment == "" {
 		req.Environment = "prd"
@@ -96,8 +117,11 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	var site SiteForCollect
 	err := s.DB.QueryRow(ctx, `SELECT id,site_key,tracking_key_hash,server_api_key_hash,allowed_domains,least(1000,greatest(1,coalesce((SELECT (value->>'max_events_per_request')::int FROM settings WHERE key='security'),100))),(SELECT value FROM settings WHERE key='privacy'),timezone FROM sites WHERE site_key=$1 AND active`, req.SiteID).
 		Scan(&site.ID, &site.SiteKey, &site.TrackingHash, &site.ServerKeyHash, &site.AllowedDomains, &site.MaxEvents, &site.PrivacyRaw, &site.Timezone)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, errors.New("unknown site")
+	}
+	if err != nil {
+		return 0, unavailable(err)
 	}
 	providedHash := auth.HashToken(req.TrackingKey)
 	if origin == "" {
@@ -114,8 +138,10 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		return 0, fmt.Errorf("at most %d events are accepted per request", site.MaxEvents)
 	}
 	var environmentMode string
-	if err := s.DB.QueryRow(ctx, `SELECT contract_mode FROM site_environments WHERE site_id=$1 AND name=$2 AND active`, site.ID, req.Environment).Scan(&environmentMode); err != nil {
-		return 0, errors.New("unknown or inactive environment")
+	if err := s.DB.QueryRow(ctx, `SELECT contract_mode FROM site_environments WHERE site_id=$1 AND name=$2 AND active`, site.ID, req.Environment).Scan(&environmentMode); errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrUnknownEnvironment
+	} else if err != nil {
+		return 0, unavailable(err)
 	}
 	names := make([]string, 0, len(req.Events))
 	for _, event := range req.Events {
@@ -125,7 +151,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		FROM event_definitions d JOIN event_contract_versions v ON v.site_id=d.site_id AND v.event_name=d.name
 		WHERE d.site_id=$1 AND d.name=ANY($2) AND v.status<>'draft'`, site.ID, names)
 	if err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	type definition struct {
 		mode   string
@@ -142,7 +168,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		var item definition
 		if err := definitionRows.Scan(&name, &current, &version, &item.mode, &item.schema); err != nil {
 			definitionRows.Close()
-			return 0, err
+			return 0, unavailable(err)
 		}
 		contracts := definitions[name]
 		if contracts.versions == nil {
@@ -152,7 +178,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		definitions[name] = contracts
 	}
 	if err := definitionRows.Err(); err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	definitionRows.Close()
 	for i := range req.Events {
@@ -200,7 +226,7 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	// detection, and the console would go on showing the policy that was set.
 	privacy, err := privacypolicy.Parse(site.PrivacyRaw)
 	if err != nil {
-		return 0, fmt.Errorf("privacy policy could not be read: %w", err)
+		return 0, unavailable(fmt.Errorf("privacy policy could not be read: %w", err))
 	}
 	privacyBlocked := countPrivacyBlocked(req, privacy.BlockedProperties)
 	identifiedBefore := strings.TrimSpace(req.UserID) != ""
@@ -217,11 +243,11 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	payload := model.InboxPayload{Request: req, ClientIP: clientIP, Origin: origin, UserAgent: userAgent, ReceivedUnix: time.Now().UnixMilli(), PrivacyBlocked: privacyBlocked, PIIDetected: piiDetected, UserIDRefused: userIDRefused}
 	body, err := payload.JSON()
 	if err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	defer tx.Rollback(ctx)
 	receivedDate := time.Now()
@@ -255,15 +281,15 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 		count := counts[name]
 		if _, err := tx.Exec(ctx, `INSERT INTO data_quality_daily(site_id,event_date,environment,event_name,received,warnings)
 			VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(site_id,event_date,environment,event_name) DO UPDATE SET received=data_quality_daily.received+excluded.received,warnings=data_quality_daily.warnings+excluded.warnings,updated_at=now()`, site.ID, receivedDate.Format("2006-01-02"), req.Environment, name, count.received, count.warnings); err != nil {
-			return 0, err
+			return 0, unavailable(err)
 		}
 	}
 	var inboxID int64
 	if err = tx.QueryRow(ctx, `INSERT INTO event_inbox(site_id,payload) VALUES($1,$2) RETURNING id`, site.ID, body).Scan(&inboxID); err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, err
+		return 0, unavailable(err)
 	}
 	return inboxID, nil
 }

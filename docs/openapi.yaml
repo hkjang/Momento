@@ -19,6 +19,10 @@ paths:
         '202': {description: Durable acceptance completed}
         '400': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
+        '404': {description: Unknown site or environment}
+        '422': {description: Rejected by an event contract or the PII policy}
+        '429': {description: Rate limited}
+        '503': {description: Temporarily unavailable; send the same events again later}
   /api/v1/auth/login:
     post:
       summary: Local administrator login

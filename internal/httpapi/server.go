@@ -394,6 +394,7 @@ func (s *Server) spaHandler() http.Handler {
 		clean := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 		if clean != "." && clean != "" {
 			if info, err := fs.Stat(s.Web, clean); err == nil && !info.IsDir() {
+				setAssetCaching(w.Header(), clean)
 				files.ServeHTTP(w, r)
 				return
 			}
@@ -408,10 +409,34 @@ func (s *Server) spaHandler() http.Handler {
 	})
 }
 
+// setAssetCaching says how long a static file may be reused. With no directive a
+// browser guesses from the file's age, which for a tracker in a freshly built
+// image is close to nothing: every page view of every measured application asked
+// for it again.
+func setAssetCaching(header http.Header, name string) {
+	switch {
+	case name == "tracker.js":
+		// The address never changes, so an upgrade has to be able to reach it.
+		// For a day after the hour is up the copy at hand is used while a new
+		// one is fetched behind it, and no page waits for that.
+		header.Set("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400")
+		// It is loaded by other origins on purpose, including ones that isolate
+		// themselves and refuse a script that does not say so.
+		header.Set("Cross-Origin-Resource-Policy", "cross-origin")
+	case strings.HasPrefix(name, "assets/"):
+		// The build puts a hash of the content in the name.
+		header.Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+}
+
 func (s *Server) collectOptions(w http.ResponseWriter, r *http.Request) {
 	setCORS(w, r)
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Momento-Key")
+	// Without this a browser remembers the answer for five seconds, so nearly
+	// every delivery from a page still running an older tracker asked again.
+	// Two hours is the longest a browser will honour.
+	w.Header().Set("Access-Control-Max-Age", "7200")
 	w.WriteHeader(http.StatusNoContent)
 }
 func setCORS(w http.ResponseWriter, r *http.Request) {
@@ -448,6 +473,18 @@ func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id, err := s.Collector.Accept(r.Context(), req, r.Header.Get("Origin"), ip, r.UserAgent())
+	if errors.Is(err, service.ErrCollectorUnavailable) {
+		// The reason names tables and hosts, and the reader is somebody else's
+		// web page.
+		s.Logger.Error("collector could not store events", "site", req.SiteID, "error", err)
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "COLLECTOR_UNAVAILABLE", service.ErrCollectorUnavailable.Error())
+		return
+	}
+	if errors.Is(err, service.ErrUnknownEnvironment) {
+		writeError(w, http.StatusNotFound, "UNKNOWN_ENVIRONMENT", err.Error())
+		return
+	}
 	if err != nil {
 		code := "VALIDATION_ERROR"
 		status := 400
