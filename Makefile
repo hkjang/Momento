@@ -1,4 +1,4 @@
-.PHONY: test verify build dev docker release-image
+.PHONY: test verify perf build dev docker release-image
 
 # internal/version holds the one declaration of what this tree is; a build that
 # names no version reports that rather than a placeholder.
@@ -39,6 +39,8 @@ test:
 #     MOMENTO_TEST_POSTGRES_DSN, and CI sets it to a postgres:17-alpine service
 #     it starts for the job.
 #
+#   - CI also runs `make perf`, which needs a Chrome.
+#
 # Each recipe line runs in its own shell, so `cd sdk` does not leak into the line
 # after it.
 verify:
@@ -47,6 +49,11 @@ verify:
 	go run golang.org/x/vuln/cmd/govulncheck@latest ./cmd/... ./internal/...
 	cd sdk && npm ci && npm audit && npm run typecheck && npm test && npm run build
 	cd web && npm ci && npm audit && npm run lint && npm test && npm run build
+
+# What the tracker costs the page it measures, in a real browser. Set CHROME if it
+# is not at /usr/bin/google-chrome or /usr/bin/chromium.
+perf:
+	cd sdk && npm run build && npm run perf
 
 build:
 	cd sdk && npm run build

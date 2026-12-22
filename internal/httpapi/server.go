@@ -56,7 +56,7 @@ type Server struct {
 }
 
 func New(db *pgxpool.Pool, web fs.FS, logger *slog.Logger, secrets *secret.Cipher) *Server {
-	server := &Server{DB: db, Auth: auth.Service{DB: db}, Collector: service.CollectorService{DB: db}, Secrets: secrets, Web: web, Logger: logger, Limiter: newRateLimiter(6000), LoginLimiter: newRateLimiter(10)}
+	server := &Server{DB: db, Auth: auth.Service{DB: db}, Collector: service.CollectorService{DB: db, Config: service.NewCollectorConfig()}, Secrets: secrets, Web: web, Logger: logger, Limiter: newRateLimiter(6000), LoginLimiter: newRateLimiter(10)}
 	var limit int
 	if db.QueryRow(context.Background(), `SELECT coalesce((value->>'collector_rate_limit_per_minute')::int,6000) FROM settings WHERE key='security'`).Scan(&limit) == nil {
 		server.Limiter.SetLimit(limit)
@@ -91,7 +91,7 @@ func (s *Server) Handler() http.Handler {
 	r.Post("/collect/v1/events", s.collect)
 
 	r.Group(func(api chi.Router) {
-		api.Use(s.requireAuth)
+		api.Use(s.requireAuth, s.forgetCollectorConfig)
 		api.Get("/api/v1/me", s.me)
 		api.Patch("/api/v1/me", s.sessionOnly(s.updateMe))
 		api.Get("/api/v1/me/keys", s.sessionOnly(s.listMyKeys))
@@ -406,6 +406,19 @@ func (s *Server) spaHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(index))
+	})
+}
+
+// forgetCollectorConfig makes the collector read its configuration again after
+// anything that may have changed it. Which routes those are is not listed here:
+// a route added later and left off would keep a revoked key working, and asking
+// again after a write that changed nothing costs one query.
+func (s *Server) forgetCollectorConfig(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			defer s.Collector.Config.Forget()
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

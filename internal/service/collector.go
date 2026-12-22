@@ -68,7 +68,11 @@ type SiteForCollect struct {
 	Timezone       string
 }
 
-type CollectorService struct{ DB *pgxpool.Pool }
+type CollectorService struct {
+	DB *pgxpool.Pool
+	// Config remembers what every request asks the database for. Nil asks each time.
+	Config *CollectorConfig
+}
 
 // ErrCollectorUnavailable marks a refusal that says nothing about the payload:
 // the database could not be reached, or gave up. The tracker keeps what it sent
@@ -114,14 +118,9 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 			return 0, fmt.Errorf("event %q has too many properties", event.Name)
 		}
 	}
-	var site SiteForCollect
-	err := s.DB.QueryRow(ctx, `SELECT id,site_key,tracking_key_hash,server_api_key_hash,allowed_domains,least(1000,greatest(1,coalesce((SELECT (value->>'max_events_per_request')::int FROM settings WHERE key='security'),100))),(SELECT value FROM settings WHERE key='privacy'),timezone FROM sites WHERE site_key=$1 AND active`, req.SiteID).
-		Scan(&site.ID, &site.SiteKey, &site.TrackingHash, &site.ServerKeyHash, &site.AllowedDomains, &site.MaxEvents, &site.PrivacyRaw, &site.Timezone)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, errors.New("unknown site")
-	}
+	site, err := s.site(ctx, req.SiteID)
 	if err != nil {
-		return 0, unavailable(err)
+		return 0, err
 	}
 	providedHash := auth.HashToken(req.TrackingKey)
 	if origin == "" {
@@ -137,50 +136,11 @@ func (s CollectorService) Accept(ctx context.Context, req model.CollectRequest, 
 	if len(req.Events) > site.MaxEvents {
 		return 0, fmt.Errorf("at most %d events are accepted per request", site.MaxEvents)
 	}
-	var environmentMode string
-	if err := s.DB.QueryRow(ctx, `SELECT contract_mode FROM site_environments WHERE site_id=$1 AND name=$2 AND active`, site.ID, req.Environment).Scan(&environmentMode); errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrUnknownEnvironment
-	} else if err != nil {
-		return 0, unavailable(err)
-	}
-	names := make([]string, 0, len(req.Events))
-	for _, event := range req.Events {
-		names = append(names, event.Name)
-	}
-	definitionRows, err := s.DB.Query(ctx, `SELECT d.name,d.current_version,v.version,v.validation_mode,v.schema
-		FROM event_definitions d JOIN event_contract_versions v ON v.site_id=d.site_id AND v.event_name=d.name
-		WHERE d.site_id=$1 AND d.name=ANY($2) AND v.status<>'draft'`, site.ID, names)
+	rules, err := s.contracts(ctx, site.ID, req.Environment)
 	if err != nil {
-		return 0, unavailable(err)
+		return 0, err
 	}
-	type definition struct {
-		mode   string
-		schema []byte
-	}
-	type eventContracts struct {
-		current  int
-		versions map[int]definition
-	}
-	definitions := map[string]eventContracts{}
-	for definitionRows.Next() {
-		var name string
-		var current, version int
-		var item definition
-		if err := definitionRows.Scan(&name, &current, &version, &item.mode, &item.schema); err != nil {
-			definitionRows.Close()
-			return 0, unavailable(err)
-		}
-		contracts := definitions[name]
-		if contracts.versions == nil {
-			contracts = eventContracts{current: current, versions: map[int]definition{}}
-		}
-		contracts.versions[version] = item
-		definitions[name] = contracts
-	}
-	if err := definitionRows.Err(); err != nil {
-		return 0, unavailable(err)
-	}
-	definitionRows.Close()
+	environmentMode, definitions := rules.mode, rules.events
 	for i := range req.Events {
 		contracts, known := definitions[req.Events[i].Name]
 		warnings := []string{}

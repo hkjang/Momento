@@ -6,10 +6,12 @@
   "scripts": {
     "build": "esbuild src/index.ts --bundle --minify --target=es2018 --format=iife --outfile=dist/tracker.js",
     "typecheck": "tsc --noEmit",
+    "perf": "node perf/hostCost.mjs",
     "test": "\"${npm_node_execpath:-node}\" --test test/*.test.mjs"
   },
   "devDependencies": {
     "esbuild": "0.25.9",
+    "playwright-core": "1.66.1",
     "typescript": "5.9.2"
   }
 }

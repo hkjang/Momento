@@ -298,3 +298,87 @@ test("페이지가 바쁜 동안 전송이 쌓이지 않는다", async () => {
     setGlobal("requestIdleCallback", undefined);
   }
 });
+
+/** engagement drives the clock the tracker measures active time with. */
+function engagement() {
+  const { requests } = harness();
+  let clock = 1000;
+  let tick;
+  setGlobal("performance", { now: () => clock, getEntriesByType: () => [] });
+  setGlobal("setInterval", (handler) => {
+    tick = handler;
+    return 0;
+  });
+  const tracker = start({ autoTrack: true, autoRUM: false, batchSize: 500 });
+  return {
+    tracker,
+    requests,
+    advance: (ms) => (clock += ms),
+    tick: () => tick(),
+    seconds: (tracker) =>
+      tracker.queue
+        .filter((event) => event.name === "user_engagement")
+        .map((event) => event.properties.active_seconds),
+  };
+}
+
+test("자리를 비운 화면은 활성 시간을 보내지 않는다", () => {
+  const e = engagement();
+  // One minute of use from the arrival itself, then eight hours of nobody.
+  for (let i = 0; i < 480; i += 1) {
+    e.advance(60_000);
+    e.tick();
+  }
+  assert.deepEqual(e.seconds(e.tracker), [60]);
+  // Somebody comes back and reads for half a minute, moving the pointer.
+  for (let i = 0; i < 30; i += 1) {
+    dispatch("pointermove");
+    e.advance(1000);
+  }
+  e.tick();
+  assert.deepEqual(e.seconds(e.tracker), [60, 30]);
+  e.tracker.consent.deny();
+});
+
+test("떠날 때 1분이 안 된 활성 시간도 보내고, 숨겨진 동안은 세지 않는다", async () => {
+  const e = engagement();
+  e.advance(20_500);
+  document.visibilityState = "hidden";
+  dispatch("visibilitychange");
+  const read = async () =>
+    (await Promise.all(beacons.map(async (b) => JSON.parse(await b.text()))))
+      .flatMap((payload) => payload.events)
+      .filter((event) => event.name === "user_engagement")
+      .map((event) => event.properties.active_seconds);
+  assert.deepEqual(await read(), [20]);
+  e.advance(300_000);
+  e.tick();
+  document.visibilityState = "visible";
+  dispatch("visibilitychange");
+  e.advance(5_000);
+  document.visibilityState = "hidden";
+  dispatch("visibilitychange");
+  assert.deepEqual(await read(), [20, 5]);
+  e.tracker.consent.deny();
+});
+
+test("오래 비운 탭을 닫는 것은 새 방문이 아니다", async () => {
+  harness();
+  const tracker = start({ autoTrack: true });
+  tracker.track("click");
+  const session = tracker.sessionId;
+  const last = tracker.lastEventAt;
+  tracker.queue = [];
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * 60 * 60_000;
+  try {
+    tracker.trackLate("web_vital", { metric: "LCP" });
+  } finally {
+    Date.now = realNow;
+  }
+  assert.deepEqual(
+    tracker.queue.map((e) => [e.name, e.session_id, e.timestamp]),
+    [["web_vital", session, last]],
+  );
+  tracker.consent.deny();
+});

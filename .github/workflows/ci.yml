@@ -52,6 +52,12 @@ jobs:
       - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./cmd/... ./internal/...
       - run: npm ci && npm audit && npm run typecheck && npm test && npm run build
         working-directory: sdk
+      # What the tracker costs the page it is installed in, in the browser the
+      # runner already has. `make verify` leaves this out because it needs one.
+      - run: npm run perf
+        working-directory: sdk
+        env:
+          CHROME: /usr/bin/google-chrome
       - run: npm ci && npm audit && npm run lint && npm test && npm run build
         working-directory: web
       - name: Build production image

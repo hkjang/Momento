@@ -167,6 +167,8 @@ const RETRY_REFUSED_MS = 60_000;
 /** Browsers refuse a keepalive body beyond 64KB, for all of them together. */
 const KEEPALIVE_BYTES = 60_000;
 const SCROLL_CHECK_MS = 250;
+/** How long after the last sign of somebody a page still counts as being used. */
+const IDLE_AFTER_MS = 60_000;
 /** Errors reported by one page: in total, and with the same message. */
 const ERRORS_PER_PAGE = 30;
 const SAME_ERROR_PER_PAGE = 5;
@@ -435,6 +437,11 @@ export class MomentoTracker {
   private formsStarted = new WeakSet<Element>();
   private errorsThisPage = new Map<string, number>();
   private errorTotal = 0;
+  // Active time that has been seen and not yet reported. It runs from
+  // `activeFrom` to `activeUntil`, which every sign of activity moves on.
+  private activeMs = 0;
+  private activeFrom = 0;
+  private activeUntil = 0;
   private options: MomentoOptions | null = null;
   private visitorId = "";
   private sessionId = "";
@@ -484,7 +491,7 @@ export class MomentoTracker {
       mode: "full",
       sessionTimeoutMinutes: 30,
       autoTrack: true,
-      heartbeatSeconds: 15,
+      heartbeatSeconds: 60,
       batchSize: 10,
       collectElementText: false,
       sanitizeErrorMessages: true,
@@ -577,6 +584,23 @@ export class MomentoTracker {
     } catch (error) {
       this.log("track failed", error);
     }
+  }
+
+  /**
+   * trackLate records something about the visit that was, as the page is hidden.
+   * It neither starts a session nor extends one: somebody who comes back to a tab
+   * after lunch only to close it has not made another visit.
+   */
+  private trackLate(name: string, properties: Properties) {
+    if (!this.canTrack()) return;
+    const now = Date.now();
+    const timeout = (this.options?.sessionTimeoutMinutes || 30) * 60_000;
+    this.enqueue(
+      name,
+      { ...properties, ...this.releaseContext() },
+      now - this.lastEventAt > timeout ? this.lastEventAt : now,
+    );
+    this.scheduleFlush();
   }
 
   private enqueue(name: string, properties: Properties, timestamp: number) {
@@ -1192,14 +1216,21 @@ export class MomentoTracker {
         : "poor";
   }
 
-  private trackVital(metric: string, value: number, extra: Properties = {}) {
+  private trackVital(
+    metric: string,
+    value: number,
+    extra: Properties = {},
+    late = false,
+  ) {
     if (!Number.isFinite(value) || value < 0) return;
-    this.track("web_vital", {
+    const properties = {
       metric,
       value: Math.round(value * 1000) / 1000,
       rating: this.vitalRating(metric, value),
       ...extra,
-    });
+    };
+    if (late) this.trackLate("web_vital", properties);
+    else this.track("web_vital", properties);
   }
 
   private installRUM() {
@@ -1257,9 +1288,9 @@ export class MomentoTracker {
     const emitFinalVitals = () => {
       if (emitted) return;
       emitted = true;
-      if (lastLCP) this.trackVital("LCP", lastLCP);
-      this.trackVital("CLS", cls);
-      if (maxINP) this.trackVital("INP", maxINP);
+      if (lastLCP) this.trackVital("LCP", lastLCP, {}, true);
+      this.trackVital("CLS", cls, {}, true);
+      if (maxINP) this.trackVital("INP", maxINP, {}, true);
       // Reported once, so there is nothing left to watch for.
       for (const observer of observers) observer.disconnect();
     };
@@ -1504,15 +1535,68 @@ export class MomentoTracker {
       });
       this.reportErrorAfterClick("unhandledrejection");
     });
+    this.installEngagement();
+  }
+
+  /**
+   * installEngagement measures how long the page is in use. It used to report
+   * fifteen seconds every fifteen seconds for as long as the tab was visible, so
+   * a page left open on a second screen sent close to two thousand events in a
+   * working day, all of them saying that somebody was there. Time now counts only
+   * for a minute after the last sign of a person, and is sent once a minute and
+   * when the page is hidden, as the seconds there were.
+   */
+  private installEngagement() {
+    const active = () => {
+      const now = elapsed();
+      // Pointer moves arrive faster than frames, and a second is close enough.
+      if (this.activeUntil - now > IDLE_AFTER_MS - 1000) return;
+      this.settleActive(now);
+      this.activeUntil = now + IDLE_AFTER_MS;
+    };
+    const visible = () => document.visibilityState === "visible";
+    if (visible()) active();
+    for (const name of [
+      "pointermove",
+      "pointerdown",
+      "keydown",
+      "scroll",
+      "touchmove",
+    ])
+      listen(name, () => visible() && active(), {
+        capture: true,
+        passive: true,
+      });
+    listen("visibilitychange", () => {
+      if (visible()) return active();
+      this.settleActive(elapsed());
+      this.activeUntil = 0;
+      const seconds = this.takeActiveSeconds();
+      if (seconds)
+        this.trackLate("user_engagement", { active_seconds: seconds });
+    });
     window.setInterval(
       () => {
-        if (document.visibilityState === "visible")
-          this.track("user_engagement", {
-            active_seconds: this.options?.heartbeatSeconds,
-          });
+        this.settleActive(elapsed());
+        const seconds = this.takeActiveSeconds();
+        if (seconds) this.track("user_engagement", { active_seconds: seconds });
       },
-      (this.options?.heartbeatSeconds || 15) * 1000,
+      (this.options?.heartbeatSeconds || 60) * 1000,
     );
+  }
+
+  /** settleActive moves the time used up to now into what is to be reported. */
+  private settleActive(now: number) {
+    const until = Math.min(now, this.activeUntil);
+    if (until > this.activeFrom) this.activeMs += until - this.activeFrom;
+    this.activeFrom = now;
+  }
+
+  /** takeActiveSeconds leaves the part of a second for the next report. */
+  private takeActiveSeconds(): number {
+    const seconds = Math.floor(this.activeMs / 1000);
+    this.activeMs -= seconds * 1000;
+    return seconds;
   }
 
   /**

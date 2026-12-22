@@ -72,6 +72,14 @@ func TestBuildGatesInCIHaveALocalCounterpart(t *testing.T) {
 			local: "cd sdk && npm ci && npm audit && npm run typecheck && npm test && npm run build",
 		},
 		{
+			name:  "tracker cost in a browser",
+			ciRun: "npm run perf",
+			local: "cd sdk && npm run build && npm run perf",
+			// `make perf` runs it. It is not part of `verify` because it needs a
+			// Chrome, which the CI runner has and a development machine may not.
+			exempt: "it needs a browser, so it has its own target",
+		},
+		{
 			name:  "web npm gate",
 			ciRun: "npm ci && npm audit && npm run lint && npm test && npm run build",
 			local: "cd web && npm ci && npm audit && npm run lint && npm test && npm run build",
